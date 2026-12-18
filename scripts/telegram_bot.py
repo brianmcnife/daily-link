@@ -22,6 +22,7 @@
 #    /click      naver_click.py 실행
 #    /blog       naver_blog_draft.py 실행
 #    /designhub  designhub_upload.py 실행
+#    /adpost     adpost_check.py 실행 (네이버 애드포스트 수익·노출 조회)
 #    /help       명령어 목록
 #
 #  ※ bot_token.txt · allowed_chat_id.txt 는 절대 공유하거나 GitHub 에 올리지 마세요.
@@ -38,6 +39,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 LOG_DIR = HERE / "logs"
@@ -61,6 +63,7 @@ SCRIPTS = {
     "click": {"script": "naver_click.py", "label": "/click"},
     "blog": {"script": "naver_blog_draft.py", "label": "/blog"},
     "designhub": {"script": "designhub_upload.py", "label": "/designhub"},
+    "adpost": {"script": "adpost_check.py", "label": "/adpost", "photo": "adpost-latest.png"},
 }
 
 HELP_TEXT = (
@@ -70,6 +73,7 @@ HELP_TEXT = (
     "/click — 네이버페이 적립 링크 실행 (naver_click.py)\n"
     "/blog — 네이버 블로그 임시저장 (naver_blog_draft.py)\n"
     "/designhub — 디자인허브 '제출 예정' 업로드 (designhub_upload.py)\n"
+    "/adpost — 네이버 애드포스트 수익·노출 조회 (adpost_check.py)\n"
     "/help — 이 명령어 목록 보기\n"
     "\n"
     "· 실행 명령을 보내면 \"실행 중이에요...\" 답장 뒤 결과를 보내 드려요.\n"
@@ -102,6 +106,36 @@ class TelegramError(Exception):
         self.description = description
 
 
+def _http_error_to_telegram(exc: urllib.error.HTTPError) -> TelegramError:
+    body = ""
+    try:
+        body = exc.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        pass
+    code = exc.code
+    description = body or str(exc)
+    try:
+        parsed = json.loads(body)
+        description = str(parsed.get("description") or description)
+        code = int(parsed.get("error_code") or code)
+    except Exception:  # noqa: BLE001
+        pass
+    return TelegramError(code, description)
+
+
+def _parse_telegram_response(raw: str):
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        raise TelegramError(0, "텔레그램 응답을 해석하지 못했어요") from None
+    if not payload.get("ok"):
+        raise TelegramError(
+            int(payload.get("error_code") or 0),
+            str(payload.get("description") or "unknown error"),
+        )
+    return payload.get("result")
+
+
 def api_call(token: str, method: str, params: dict | None = None, timeout: float = HTTP_TIMEOUT):
     url = API_BASE.format(token=token, method=method)
     data = None
@@ -114,30 +148,8 @@ def api_call(token: str, method: str, params: dict | None = None, timeout: float
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        code = exc.code
-        description = body or str(exc)
-        try:
-            parsed = json.loads(body)
-            description = str(parsed.get("description") or description)
-            code = int(parsed.get("error_code") or code)
-        except Exception:  # noqa: BLE001
-            pass
-        raise TelegramError(code, description) from None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        raise TelegramError(0, "텔레그램 응답을 해석하지 못했어요") from None
-    if not payload.get("ok"):
-        raise TelegramError(
-            int(payload.get("error_code") or 0),
-            str(payload.get("description") or "unknown error"),
-        )
-    return payload.get("result")
+        raise _http_error_to_telegram(exc) from None
+    return _parse_telegram_response(raw)
 
 
 def safe_error(exc: Exception, token: str) -> str:
@@ -180,6 +192,72 @@ def send_message(token: str, chat_id: int, text: str, reply_to: int | None = Non
         bot_log(f"sendMessage 실패: {exc.code} {exc.description}")
     except Exception as exc:  # noqa: BLE001
         bot_log(f"sendMessage 오류: {safe_error(exc, token)}")
+    return False
+
+
+def build_photo_multipart(
+    boundary: str,
+    chat_id: int,
+    photo_path: pathlib.Path,
+    caption: str = "",
+    reply_to: int | None = None,
+) -> bytes:
+    """Telegram sendPhoto 용 multipart/form-data 본문을 만듭니다 (표준 라이브러리만)."""
+    chunks: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n'
+                "\r\n"
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+
+    add_field("chat_id", str(chat_id))
+    if reply_to:
+        add_field("reply_to_message_id", str(reply_to))
+    if caption:
+        add_field("caption", clamp_message(caption, 1024))
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="photo"; filename="{photo_path.name}"\r\n'
+            "Content-Type: image/png\r\n"
+            "\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(pathlib.Path(photo_path).read_bytes())
+    chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks)
+
+
+def send_photo(
+    token: str,
+    chat_id: int,
+    photo_path: pathlib.Path,
+    caption: str = "",
+    reply_to: int | None = None,
+) -> bool:
+    """Telegram sendPhoto API 로 이미지를 보냅니다."""
+    boundary = "----HomeAutoBoundary" + uuid.uuid4().hex
+    try:
+        body = build_photo_multipart(boundary, chat_id, pathlib.Path(photo_path), caption=caption, reply_to=reply_to)
+        request = urllib.request.Request(
+            API_BASE.format(token=token, method="sendPhoto"),
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            raw = response.read().decode("utf-8", "replace")
+        _parse_telegram_response(raw)
+        return True
+    except TelegramError as exc:
+        bot_log(f"sendPhoto 실패: {exc.code} {exc.description}")
+    except Exception as exc:  # noqa: BLE001
+        bot_log(f"sendPhoto 오류: {safe_error(exc, token)}")
     return False
 
 
@@ -425,10 +503,22 @@ def result_headline(key: str, exit_code: int, elapsed: float) -> str:
     return f"❌ {label} 실패 (exit {exit_code}, {secs})"
 
 
+def _file_mtime(path: pathlib.Path | None) -> float:
+    if path is None:
+        return 0.0
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> None:
     info = SCRIPTS[key]
     label = info["label"]
     script_path = HERE / info["script"]
+    photo_name = info.get("photo")
+    photo_path = (LOG_DIR / photo_name) if photo_name else None
+    photo_before = _file_mtime(photo_path)
     started = time.time()
     try:
         if not script_path.exists():
@@ -473,6 +563,14 @@ def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> 
             body = "\n".join(log_lines) if log_lines else "(출력 없음)"
         text = f"{headline}\n\n{tail_chars(body, LOG_TAIL_CHARS)}"
         send_message(token, chat_id, text, reply_to=reply_to)
+        if photo_path is not None and _file_mtime(photo_path) > photo_before:
+            send_photo(
+                token,
+                chat_id,
+                photo_path,
+                caption=f"{label} 화면 (logs/{photo_path.name})",
+                reply_to=reply_to,
+            )
     finally:
         release_lock()
 
