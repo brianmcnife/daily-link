@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+# ============================================================
+#  designhub_upload.py  ―  미리캔버스 디자인허브 '제출 예정' PNG 자동 업로드
+#
+#  하는 일
+#   1) GitHub(daily-link)의 designhub/queue.json 을 받아 아직 올리지 않은 PNG 목록을 읽습니다.
+#   2) PNG 파일들을 downloads_cache/ 에 내려받습니다.
+#   3) 전용 로그인 세션(~/.home_auto_profile)으로 디자인허브에 접속해서
+#      '제출 예정'에 이미 있는 파일명은 건너뛰고, 없는 파일만 '콘텐츠 업로드' 페이지에 올립니다.
+#   4) 마지막에 '제출 예정' 화면을 다시 확인해 결과를 출력하고 '완료' 를 알립니다.
+#
+#  ※ 심사 제출(요소명·키워드·프리미엄 선택·'생성형 AI' 체크 등)은 하지 않습니다.
+#     '제출 예정'에 올리기까지가 이 스크립트의 일이고, 메타데이터 입력·심사 제출은
+#     피클 서버에서 이어받거나 제출 화면에서 직접 하시면 됩니다.
+#
+#  실행
+#    python3 designhub_upload.py                 # 창을 띄워서 실행 (권장)
+#    python3 designhub_upload.py --headless      # 창 없이 실행
+#    python3 designhub_upload.py --dry-run       # 내려받기까지만 (브라우저 안 엶)
+#    python3 designhub_upload.py --queue 다른경로.json
+#    HOME_AUTO_CHANNEL=chrome python3 designhub_upload.py   # 맥에 깔린 크롬 사용
+#
+#  종료 코드: 0 정상 / 1 오류·일부 확인 필요 / 2 세팅 필요 / 3 로그인 세션 만료
+# ============================================================
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+VENV_PY = pathlib.Path.home() / ".home_auto_venv" / "bin" / "python3"
+PROFILE_DIR = pathlib.Path.home() / ".home_auto_profile"
+CACHE_DIR = HERE / "downloads_cache"
+
+RAW_BASE = "https://raw.githubusercontent.com/brianmcnife/daily-link/main/"
+QUEUE_URL = RAW_BASE + "designhub/queue.json"
+DESIGNHUB_HOME = "https://designhub.miricanvas.com/"
+DESIGNHUB_UPLOAD_URL = "https://designhub.miricanvas.com/ko/element/upload"
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) HomeAuto/1.0"
+
+
+def _reexec_with_venv() -> None:
+    """playwright 는 setup_mac.sh 가 만든 전용 환경에만 있어요.
+
+    macOS 의 venv python3 는 심볼릭 링크라 .resolve() 가 /usr/bin/python3 로 풀리는
+    경우가 있어서, sys.prefix 와 실행 파일 경로(abs)로 직접 비교합니다.
+    """
+    try:
+        import playwright  # noqa: F401
+        return
+    except Exception:
+        pass
+    venv_root = str(VENV_PY.parent.parent)
+    same_venv = (sys.prefix == venv_root) or (os.path.abspath(sys.executable) == str(VENV_PY))
+    if VENV_PY.exists() and not same_venv:
+        os.execv(str(VENV_PY), [str(VENV_PY), os.path.abspath(__file__), *sys.argv[1:]])
+    print("[중단] 먼저 setup_mac.sh 를 한 번 실행해 주세요:  bash setup_mac.sh", file=sys.stderr)
+    sys.exit(2)
+
+
+_reexec_with_venv()
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+
+# ------------------------------------------------------------
+# 로그 (화면 + logs/YYYY-MM-DD.log 동시 기록)
+# ------------------------------------------------------------
+def make_logger(log_path: pathlib.Path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(message: str, echo: bool = True) -> None:
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp} {message}"
+        if echo:
+            print(line, flush=True)
+        try:
+            with open(log_path, "a", encoding="utf-8") as fp:
+                fp.write(line + "\n")
+        except OSError:
+            pass
+
+    return log
+
+
+# ------------------------------------------------------------
+# 원격 파일 읽기
+# ------------------------------------------------------------
+def fetch_bytes(url: str, timeout: int = 30) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": UA, "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def download_to(url: str, dest: pathlib.Path) -> int:
+    data = fetch_bytes(url)
+    if not data:
+        raise ValueError("빈 파일이에요")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    part.write_bytes(data)
+    os.replace(part, dest)
+    return len(data)
+
+
+def load_queue(source: str) -> tuple[dict, str]:
+    """queue.json 을 읽어 (딕셔너리, 기준 주소) 를 돌려줍니다."""
+    if source.startswith(("http://", "https://")):
+        raw = fetch_bytes(source).decode("utf-8-sig", "replace")
+        return json.loads(raw), source
+    path = pathlib.Path(source).expanduser()
+    return json.loads(path.read_text(encoding="utf-8-sig")), path.as_uri()
+
+
+def normalize_queue(queue: dict, queue_url: str) -> list[dict]:
+    """files 항목을 [{'name','url','title'}] 로 정리합니다. 문자열/딕셔너리 모두 허용."""
+    raw_files = queue.get("files") or []
+    if isinstance(raw_files, dict):
+        raw_files = list(raw_files.values())
+    base_dir = queue_url.rsplit("/", 1)[0] + "/"
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for entry in raw_files:
+        name = ""
+        url = ""
+        title = ""
+        if isinstance(entry, str):
+            value = entry.strip()
+            if value.startswith(("http://", "https://")):
+                url = value
+                name = pathlib.PurePosixPath(url.split("?")[0]).name
+            else:
+                name = pathlib.PurePosixPath(value).name
+                url = base_dir + urllib.parse.quote(name)
+        elif isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("filename") or entry.get("file") or "").strip()
+            title = str(entry.get("title") or entry.get("element_name") or "").strip()
+            url = str(entry.get("url") or "").strip()
+            if not url and entry.get("path"):
+                url = RAW_BASE + urllib.parse.quote(str(entry["path"]).lstrip("/"))
+            if not name and url:
+                name = pathlib.PurePosixPath(url.split("?")[0]).name
+            if not url and name:
+                url = base_dir + urllib.parse.quote(name)
+        if not name or not url:
+            continue
+        name = pathlib.PurePosixPath(name).name
+        if not name.lower().endswith(".png"):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        items.append({"name": name, "url": url, "title": title})
+    return items
+
+
+# ------------------------------------------------------------
+# 브라우저 옵션
+# ------------------------------------------------------------
+def _browser_kwargs() -> dict:
+    channel = os.environ.get("HOME_AUTO_CHANNEL", "").strip()
+    return {"channel": channel} if channel else {}
+
+
+def _visible_role(root, role: str, pattern: str):
+    """보이는 role 요소 하나를 찾아 돌려줍니다 (없으면 None)."""
+    try:
+        loc = root.get_by_role(role, name=re.compile(pattern))
+        count = min(loc.count(), 8)
+    except Exception:
+        return None
+    for i in range(count):
+        el = loc.nth(i)
+        try:
+            if el.is_visible():
+                return el
+        except Exception:
+            continue
+    return None
+
+
+def _visible_text(root, pattern: str):
+    try:
+        loc = root.get_by_text(re.compile(pattern))
+        count = min(loc.count(), 12)
+    except Exception:
+        return None
+    for i in range(count):
+        el = loc.nth(i)
+        try:
+            if el.is_visible():
+                return el
+        except Exception:
+            continue
+    return None
+
+
+# ------------------------------------------------------------
+# 로그인 확인
+# ------------------------------------------------------------
+def is_logged_out(page) -> bool:
+    url = (page.url or "").lower()
+    if "/login" in url or "nidlogin" in url or "nid.naver.com" in url:
+        return True
+    try:
+        if page.locator('input[type="password"]').first.is_visible():
+            return True
+    except Exception:
+        pass
+    try:
+        body_text = page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        body_text = ""
+    # 로그인된 화면 상단에는 계정(닉네임·이메일) 또는 '로그아웃' 이 보입니다.
+    if ("brianmcnife" in body_text) or ("iloveshinji@gmail.com" in body_text) or ("로그아웃" in body_text):
+        return False
+    for role in ("button", "link"):
+        try:
+            loc = page.get_by_role(role, name=re.compile(r"^\s*로그인\s*$"))
+            if loc.count() > 0 and loc.first.is_visible():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+# ------------------------------------------------------------
+# '제출 예정' 목록 화면
+# ------------------------------------------------------------
+def open_submission_list(page, log) -> bool:
+    """왼쪽 메뉴의 '제출 예정'을 눌러 목록 화면을 엽니다."""
+    for role in ("link", "button"):
+        el = _visible_role(page, role, r"제출\s*예정")
+        if el is not None:
+            try:
+                el.click(timeout=5000)
+                page.wait_for_timeout(1800)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+                log(f"[제출 예정] 목록 화면 열기 완료 — {page.url}")
+                return True
+            except Exception:
+                pass
+    el = _visible_text(page, r"제출\s*예정")
+    if el is not None:
+        try:
+            el.click(timeout=5000)
+            page.wait_for_timeout(1800)
+            log(f"[제출 예정] 목록 화면 열기 완료 — {page.url}")
+            return True
+        except Exception:
+            pass
+    log("[제출 예정] 메뉴를 찾지 못했어요.")
+    return False
+
+
+def page_text(page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        return ""
+
+
+def name_in_text(name: str, text: str) -> bool:
+    if not text:
+        return False
+    if name in text:
+        return True
+    stem = re.sub(r"\.png$", "", name, flags=re.I)
+    return bool(stem) and (stem in text)
+
+
+# ------------------------------------------------------------
+# 업로드 페이지
+# ------------------------------------------------------------
+def goto_upload_page(page, log) -> bool:
+    """'콘텐츠 업로드' 버튼을 먼저 눌러 보고, 안 되면 업로드 주소로 직접 이동합니다."""
+    for role in ("button", "link"):
+        el = _visible_role(page, role, r"콘텐츠\s*업로드")
+        if el is None:
+            continue
+        try:
+            el.click(timeout=5000)
+            page.wait_for_timeout(1500)
+            if "upload" in (page.url or "").lower() or page.locator('input[type="file"]').count() > 0:
+                log(f"[업로드] '콘텐츠 업로드' 클릭 → {page.url}")
+                return True
+        except Exception:
+            pass
+    try:
+        page.goto(DESIGNHUB_UPLOAD_URL, wait_until="domcontentloaded", timeout=30_000)
+        page.wait_for_timeout(2500)
+        try:
+            page.wait_for_load_state("networkidle", timeout=6000)
+        except Exception:
+            pass
+        log(f"[업로드] 업로드 페이지로 이동 → {page.url}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[업로드] 페이지 이동 실패 ({exc.__class__.__name__}): {exc}")
+        return False
+
+
+def attach_via_input(page, path: pathlib.Path, log) -> bool:
+    """숨겨진 <input type=file> 에 직접 파일을 지정합니다 (react-dropzone 대응)."""
+    inputs = page.locator('input[type="file"]')
+    try:
+        total = inputs.count()
+    except Exception:
+        total = 0
+    if total == 0:
+        return False
+    order: list[tuple[int, int]] = []
+    for i in range(total):
+        try:
+            accept = (inputs.nth(i).get_attribute("accept") or "").lower()
+        except Exception:
+            accept = ""
+        score = 0 if ("png" in accept or "image" in accept) else 1
+        order.append((score, i))
+    order.sort()
+    for _, i in order:
+        try:
+            inputs.nth(i).set_input_files(str(path), timeout=8000)
+            log(f"  [첨부] {path.name}: <input type=file> 로 바로 첨부")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"  [첨부] {path.name}: input[{i}] 첨부 실패 ({exc.__class__.__name__})")
+    return False
+
+
+def attach_via_chooser(page, path: pathlib.Path, log) -> bool:
+    """'콘텐츠 업로드' / '업로드' 버튼을 눌러 파일 선택창(expect_file_chooser)으로 첨부합니다."""
+    patterns = [
+        (r"콘텐츠\s*업로드", ("button", "link")),
+        (r"^\s*업로드\s*$", ("button", "link")),
+        (r"파일\s*선택|파일을?\s*선택|찾아보기", ("button", "link")),
+    ]
+    for pattern, roles in patterns:
+        for role in roles:
+            el = _visible_role(page, role, pattern)
+            if el is None:
+                continue
+            try:
+                with page.expect_file_chooser(timeout=6000) as fc_info:
+                    el.click(timeout=5000)
+                chooser = fc_info.value
+                chooser.set_files(str(path))
+                log(f"  [첨부] {path.name}: '{pattern}' 클릭 → 파일 선택창으로 첨부")
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
+def wait_upload_finish(page, name: str, log, timeout: int = 60) -> str:
+    """업로드가 끝나 화면에 파일명(또는 완료 안내)이 보일 때까지 기다립니다."""
+    end = time.time() + timeout
+    seen_at = 0.0
+    clicked_upload = False
+    while time.time() < end:
+        text = page_text(page)
+        busy = bool(re.search(r"전송\s*중|업로드\s*중|업로드\s*준비\s*중", text))
+        failed = bool(re.search(r"업로드\s*실패|실패했습니다|지원하지\s*않|오류가\s*발생", text))
+        if failed and name_in_text(name, text):
+            log(f"  [결과] {name}: 화면에 실패 안내가 보여요")
+            return "failed"
+        if re.search(r"(업로드가?\s*완료|성공적으로\s*업로드|제출\s*예정에\s*(추가|등록)|등록\s*완료)", text):
+            log(f"  [결과] {name}: 업로드 완료 안내 확인")
+            return "done"
+        if name_in_text(name, text):
+            if not seen_at:
+                seen_at = time.time()
+            if not busy and (time.time() - seen_at) >= 1.5:
+                log(f"  [결과] {name}: 화면에 파일명이 나타났어요")
+                return "done"
+        elif not clicked_upload and (time.time() + timeout - end) > 8:
+            # 파일명이 8초 넘게 안 보이면 '업로드' 버튼이 있는지 한 번 확인해 누릅니다.
+            el = _visible_role(page, "button", r"^\s*업로드\s*$")
+            if el is not None:
+                try:
+                    if el.is_enabled():
+                        el.click(timeout=5000)
+                        clicked_upload = True
+                        log(f"  [업로드] {name}: '업로드' 버튼 클릭")
+                except Exception:
+                    pass
+        page.wait_for_timeout(1200)
+    return "done" if seen_at else "unknown"
+
+
+def upload_one(page, item: dict, log) -> str:
+    """파일 1개를 업로드 페이지에서 '제출 예정'으로 올립니다. 결과: done/failed/unknown/attach_failed"""
+    path: pathlib.Path = item["path"]
+    name = item["name"]
+    log(f"[업로드] {name} 시작")
+    if not goto_upload_page(page, log):
+        return "attach_failed"
+    attached = attach_via_input(page, path, log)
+    if not attached:
+        attached = attach_via_chooser(page, path, log)
+    if not attached:
+        log(f"  [업로드] {name}: 파일을 첨부할 방법을 찾지 못했어요 (input[type=file] / 파일 선택 버튼 없음)")
+        return "attach_failed"
+    result = wait_upload_finish(page, name, log)
+    log(f"  [업로드] {name}: 결과={result}")
+    return result
+
+
+def verify_on_submission_page(page, names: list[str], log) -> dict[str, bool]:
+    """'제출 예정' 목록을 다시 열어 파일명이 보이는지 확인합니다."""
+    result = {name: False for name in names}
+    try:
+        page.goto(DESIGNHUB_HOME, wait_until="domcontentloaded", timeout=30_000)
+        page.wait_for_timeout(2000)
+    except Exception:
+        pass
+    if not open_submission_list(page, log):
+        return result
+    text = page_text(page)
+    for name in names:
+        result[name] = name_in_text(name, text)
+    return result
+
+
+# ------------------------------------------------------------
+# 실행
+# ------------------------------------------------------------
+def main() -> int:
+    parser = argparse.ArgumentParser(description="디자인허브 '제출 예정'에 PNG 를 자동 업로드합니다.")
+    parser.add_argument("--queue", default=QUEUE_URL, help="queue.json 주소 또는 로컬 파일 경로")
+    parser.add_argument("--headless", action="store_true", help="창 없이 실행")
+    parser.add_argument("--dry-run", action="store_true", help="내려받기까지만 하고 브라우저는 열지 않음")
+    args = parser.parse_args()
+
+    today = dt.date.today().isoformat()
+    log = make_logger(HERE / "logs" / f"{today}.log")
+    log("=" * 56)
+    log(f"디자인허브 업로드 시작 (headless={args.headless}, dry_run={args.dry_run})")
+    log(f"[큐] {args.queue}")
+
+    # 1) queue.json 받기
+    try:
+        queue, queue_url = load_queue(args.queue)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[중단] queue.json 을 불러오지 못했어요 ({exc.__class__.__name__}): {exc}")
+        return 1
+    items = normalize_queue(queue, queue_url)
+    if not items:
+        log("[안내] queue.json 에 올릴 PNG 파일이 없어요. (files 가 비어 있음)")
+        print("\n완료 — 올릴 파일이 없어요.")
+        return 0
+    log(f"[큐] 올릴 PNG {len(items)}개: " + ", ".join(it["name"] for it in items))
+
+    # 2) downloads_cache/ 로 내려받기
+    ready: list[dict] = []
+    for it in items:
+        dest = CACHE_DIR / it["name"]
+        try:
+            size = download_to(it["url"], dest)
+            it["path"] = dest
+            ready.append(it)
+            log(f"[내려받기] {it['name']} ({size / 1024:.0f} KB)")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[내려받기 실패] {it['name']} — {exc.__class__.__name__}: {exc}")
+    if not ready:
+        log("[중단] 내려받은 파일이 없어요.")
+        return 1
+
+    if args.dry_run:
+        print("\n[미리보기] dry-run 이라 브라우저는 열지 않았어요.")
+        for it in ready:
+            print(f"  · {it['name']}  ({it['path']})")
+        return 0
+
+    if not PROFILE_DIR.exists():
+        log(f"[중단] 로그인 프로필이 없어요({PROFILE_DIR}). 먼저 'python3 login_once.py' 를 실행해 주세요.")
+        return 1
+
+    uploaded: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
+    attempted: list[str] = []
+
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=args.headless,
+                viewport=None,
+                args=["--start-maximized"] if not args.headless else [],
+                locale="ko-KR",
+                timezone_id="Asia/Seoul",
+                accept_downloads=True,
+                **_browser_kwargs(),
+            )
+            # 사이트가 showOpenFilePicker() 를 부르면 숨은 <input type=file> 대신 OS 파일 창이 떠서
+            # 자동화가 막힐 수 있어, 파일 선택 API 를 비워 두어 기본 input 경로를 쓰게 합니다.
+            try:
+                context.add_init_script(
+                    "try { window.showOpenFilePicker = undefined; window.showDirectoryPicker = undefined; } catch (e) {}"
+                )
+            except Exception:
+                pass
+            context.set_default_timeout(20_000)
+            page = context.pages[0] if context.pages else context.new_page()
+
+            # 3) 접속 · 로그인 확인
+            try:
+                page.goto(DESIGNHUB_HOME, wait_until="domcontentloaded", timeout=30_000)
+                page.wait_for_timeout(3000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                log(f"[오류] 디자인허브 접속 실패 ({exc.__class__.__name__}): {exc}")
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                return 1
+
+            if is_logged_out(page):
+                log("[로그인 만료] 디자인허브 로그인이 풀렸어요.")
+                log("  → 터미널에서 'python3 login_once.py' 를 실행해 디자인허브에 다시 로그인해 주세요.")
+                log("  → 그다음 'python3 designhub_upload.py' 를 다시 실행하면 됩니다.")
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                return 3
+
+            log("[로그인] 디자인허브 로그인 상태 확인됨")
+
+            # 4) '제출 예정'에 이미 있는 파일 확인
+            existing_text = ""
+            if open_submission_list(page, log):
+                page.wait_for_timeout(1500)
+                existing_text = page_text(page)
+                log(f"[제출 예정] 현재 목록 화면 글자 {len(existing_text)}자 읽음")
+            else:
+                log("[제출 예정] 기존 목록을 읽지 못해 모든 파일을 업로드 시도합니다.")
+
+            pending: list[dict] = []
+            for it in ready:
+                if name_in_text(it["name"], existing_text):
+                    skipped.append(it["name"])
+                    log(f"[건너뜀] {it['name']} — 이미 '제출 예정'에 있어요")
+                else:
+                    pending.append(it)
+
+            # 5) 파일별 업로드
+            results: dict[str, str] = {}
+            for it in pending:
+                attempted.append(it["name"])
+                try:
+                    results[it["name"]] = upload_one(page, it, log)
+                except Exception as exc:  # noqa: BLE001
+                    results[it["name"]] = "failed"
+                    log(f"[오류] {it['name']} 업로드 중 예외 ({exc.__class__.__name__}): {exc}")
+
+            # 6) '제출 예정' 목록에서 결과 확인 (+ 미확인 1개는 한 번 더 시도)
+            verify_names = attempted + skipped
+            present = verify_on_submission_page(page, verify_names, log) if verify_names else {}
+            retry_needed = [it for it in pending if not present.get(it["name"])]
+            if retry_needed:
+                for it in retry_needed:
+                    log(f"[재시도] {it['name']} — '제출 예정'에서 아직 확인되지 않아 한 번 더 시도")
+                    try:
+                        results[it["name"]] = upload_one(page, it, log)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[오류] {it['name']} 재시도 중 예외 ({exc.__class__.__name__}): {exc}")
+                present = verify_on_submission_page(page, verify_names, log)
+
+            for it in pending:
+                name = it["name"]
+                if present.get(name):
+                    uploaded.append(name)
+                else:
+                    failed.append(name)
+            # 이미 있던 파일은 확인 결과와 무관하게 건너뜀 목록 유지 (확인되면 present=True)
+            log("[확인] " + ", ".join(f"{n}={'있음' if present.get(n) else '없음'}" for n in verify_names))
+
+            try:
+                context.close()
+            except Exception:
+                pass
+    except KeyboardInterrupt:
+        log("[중단] 사용자가 중지했어요.")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        log(f"[오류] 브라우저 실행 실패({exc.__class__.__name__}): {exc}")
+        if not args.headless:
+            log("       창을 못 여는 환경이면 --headless 를 붙여 다시 실행해 보세요.")
+        return 1
+
+    # 7) 결과 출력
+    log("-" * 56)
+    if uploaded:
+        log(f"업로드 완료: {', '.join(uploaded)}")
+    if skipped:
+        log(f"이미 있어 건너뜀: {', '.join(skipped)}")
+    if failed:
+        log(f"확인 필요(제출 예정에서 안 보임): {', '.join(failed)}")
+    log(f"[결과] 새로 업로드 {len(uploaded)}개 · 건너뜀 {len(skipped)}개 · 확인필요 {len(failed)}개")
+
+    print("\n" + "=" * 62)
+    if failed:
+        print(" ⚠️ 완료(일부 확인 필요) — 디자인허브 '제출 예정' 업로드를 시도했어요.")
+    elif uploaded:
+        print(" ✅ 완료 — 디자인허브 '제출 예정'에 PNG 파일을 올렸어요.")
+    elif skipped:
+        print(" ✅ 완료 — 올릴 파일은 모두 이미 '제출 예정'에 있어요. (새로 올린 파일 없음)")
+    else:
+        print(" 완료 — 처리할 파일이 없었어요.")
+    if uploaded:
+        print(f"   · 새로 올린 파일: {', '.join(uploaded)}")
+    if skipped:
+        print(f"   · 이미 있던 파일(건너뜀): {', '.join(skipped)}")
+    if failed:
+        print(f"   · 확인이 필요한 파일: {', '.join(failed)}")
+    print("   · 다음 단계: '제출 예정'에서 요소명·키워드·프리미엄(유료)·'생성형 AI로 만든 콘텐츠' 체크 후")
+    print("     심사 제출을 이어가면 됩니다. (피클 서버에서 이어받거나 직접 확인해 주세요)")
+    print("=" * 62)
+    log("=" * 56)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

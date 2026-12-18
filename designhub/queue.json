@@ -1,0 +1,22 @@
+{
+  "updated_at": "2026-12-18",
+  "title": "미리캔버스 디자인허브 '제출 예정' 업로드 대기 목록",
+  "note": "아직 디자인허브에 올리지 않은 PNG 요소만 적습니다. 맥북의 designhub_upload.py 가 이 목록을 읽어 '제출 예정'에 업로드합니다.",
+  "files": [
+    {
+      "name": "snowglobe.png",
+      "title": "겨울 눈사람 스노우볼 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/snowglobe.png"
+    },
+    {
+      "name": "party-popper.png",
+      "title": "축하 파티 폭죽·컨페티 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/party-popper.png"
+    },
+    {
+      "name": "travel-suitcase.png",
+      "title": "파스텔 옐로 여행 캐리어 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/travel-suitcase.png"
+    }
+  ]
+}

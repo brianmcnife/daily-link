@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# ============================================================
+#  naver_click.py  ―  적립 링크를 순서대로 열고 3초씩 머무는 실행 스크립트
+#
+#  하는 일
+#   - login_once.py 로 저장해 둔 로그인 세션(~/.home_auto_profile)을 그대로 씁니다.
+#   - urls.txt 에 적힌 링크를 위에서부터 하나씩 열고 3초(+약간의 여유) 머문 뒤 닫습니다.
+#   - 링크마다 성공/실패와 로그인 만료 여부를 출력하고, logs/날짜.log 에도 남깁니다.
+#
+#  실행
+#    python3 naver_click.py                 # 창을 띄워서 실행 (권장)
+#    python3 naver_click.py --headless      # 창 없이 실행 (자동 실행이 창을 못 열 때)
+#    python3 naver_click.py --seconds 5     # 링크당 체류 시간 변경
+#    python3 naver_click.py --urls 다른파일.txt
+#
+#  urls_source.txt 에 목록 주소(예: GitHub Gist raw 주소)를 적어 두면
+#  실행할 때마다 그 주소에서 최신 링크 목록을 받아 옵니다. (urls.txt 는 예비용)
+#
+#  종료 코드: 0 정상 / 1 오류 / 3 로그인 세션 만료
+# ============================================================
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import pathlib
+import random
+import re
+import sys
+import time
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+VENV_PY = pathlib.Path.home() / ".home_auto_venv" / "bin" / "python3"
+PROFILE_DIR = pathlib.Path.home() / ".home_auto_profile"
+
+URL_RE = re.compile(r"https?://[^\s)\]\"'<>]+")
+MARKDOWN_LINK_RE = re.compile(r"\]\((https?://[^)\s]+)\)")
+LOGIN_HINTS = ("nidlogin", "nid.naver.com/nidlogin", "nid.naver.com/nidlogin.login")
+
+
+def _reexec_with_venv() -> None:
+    """playwright 는 setup_mac.sh 가 만든 전용 환경에만 있어요.
+
+    macOS 의 venv python3 는 심볼릭 링크라 .resolve() 가 /usr/bin/python3 로 풀리는
+    경우가 있어서, sys.prefix 와 실행 파일 경로(abs)로 직접 비교합니다.
+    """
+    try:
+        import playwright  # noqa: F401
+        return
+    except Exception:
+        pass
+    venv_root = str(VENV_PY.parent.parent)
+    same_venv = (sys.prefix == venv_root) or (os.path.abspath(sys.executable) == str(VENV_PY))
+    if VENV_PY.exists() and not same_venv:
+        os.execv(str(VENV_PY), [str(VENV_PY), os.path.abspath(__file__), *sys.argv[1:]])
+    print("[중단] 먼저 setup_mac.sh 를 한 번 실행해 주세요:  bash setup_mac.sh", file=sys.stderr)
+    sys.exit(2)
+
+
+_reexec_with_venv()
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+
+# ------------------------------------------------------------
+# 로그 (화면 + logs/YYYY-MM-DD.log 동시 기록)
+# ------------------------------------------------------------
+def make_logger(log_path: pathlib.Path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(message: str, echo: bool = True) -> None:
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp} {message}"
+        if echo:
+            print(line, flush=True)
+        try:
+            with open(log_path, "a", encoding="utf-8") as fp:
+                fp.write(line + "\n")
+        except OSError:
+            pass
+
+    return log
+
+
+# ------------------------------------------------------------
+# 링크 목록 읽기
+# ------------------------------------------------------------
+def fetch_text(url: str) -> str:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def load_url_text(urls_path: pathlib.Path, source_path: pathlib.Path, log) -> tuple[str, str]:
+    """urls_source.txt 가 있으면 원격 목록을 먼저 시도하고, 실패하면 urls.txt 로 갑니다."""
+    if source_path.exists():
+        raw = source_path.read_text(encoding="utf-8", errors="replace")
+        active = "\n".join(
+            line for line in raw.splitlines() if not line.strip().startswith("#")
+        )
+        candidates = [
+            u
+            for u in URL_RE.findall(active)
+            if u.lower().endswith((".txt", ".md", ".json")) or "raw" in u.lower()
+        ]
+        for candidate in candidates:
+            try:
+                text = fetch_text(candidate)
+                log(f"[목록] 원격 목록을 받았어요: {candidate}")
+                return text, f"원격({candidate})"
+            except Exception as exc:  # noqa: BLE001
+                log(f"[목록] 원격 목록을 받지 못했어요 ({exc.__class__.__name__}) → urls.txt 로 진행")
+
+    if not urls_path.exists():
+        return "", ""
+    return urls_path.read_text(encoding="utf-8", errors="replace"), str(urls_path)
+
+
+def parse_urls(text: str) -> list[str]:
+    urls: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = MARKDOWN_LINK_RE.search(line) or URL_RE.search(line)
+        if not match:
+            continue
+        url = match.group(1) if match.re is MARKDOWN_LINK_RE else match.group(0)
+        url = url.rstrip(".,;")
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+# ------------------------------------------------------------
+# 실행
+# ------------------------------------------------------------
+def _browser_kwargs() -> dict:
+    channel = os.environ.get("HOME_AUTO_CHANNEL", "").strip()
+    return {"channel": channel} if channel else {}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="적립 링크를 순서대로 열어 3초씩 머뭅니다.")
+    parser.add_argument("--urls", default=str(HERE / "urls.txt"), help="링크 목록 파일 (기본: urls.txt)")
+    parser.add_argument("--source", default=str(HERE / "urls_source.txt"), help="원격 목록 주소 파일 (선택)")
+    parser.add_argument("--seconds", type=float, default=3.0, help="링크당 체류 시간(초), 기본 3")
+    parser.add_argument("--headless", action="store_true", help="창 없이 실행 (자동 실행이 창을 못 열 때)")
+    parser.add_argument("--limit", type=int, default=0, help="앞에서 몇 개만 처리 (0=전부)")
+    args = parser.parse_args()
+
+    today = dt.date.today().isoformat()
+    log = make_logger(HERE / "logs" / f"{today}.log")
+
+    log("=" * 56)
+    log(f"적립 링크 실행 시작 (headless={args.headless}, 체류 {args.seconds:.0f}초)")
+
+    text, origin = load_url_text(pathlib.Path(args.urls), pathlib.Path(args.source), log)
+    if not text:
+        log(f"[중단] 링크 목록 파일이 없어요: {args.urls}")
+        return 1
+    urls = parse_urls(text)
+    if args.limit and args.limit > 0:
+        urls = urls[: args.limit]
+    if not urls:
+        log(f"[중단] {origin} 안에 실행할 링크가 없어요.")
+        return 1
+
+    log(f"[목록] {origin} · 링크 {len(urls)}개")
+
+    if not PROFILE_DIR.exists():
+        log(f"[중단] 로그인 프로필이 없어요({PROFILE_DIR}). 먼저 'python3 login_once.py' 를 실행해 주세요.")
+        return 1
+
+    ok = 0
+    failed = 0
+    login_expired = 0
+    started = time.time()
+
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=args.headless,
+                viewport=None,
+                args=["--start-maximized"] if not args.headless else [],
+                locale="ko-KR",
+                timezone_id="Asia/Seoul",
+                **_browser_kwargs(),
+            )
+            context.set_default_timeout(20_000)
+
+            for idx, url in enumerate(urls, start=1):
+                label = f"[{idx}/{len(urls)}]"
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+                    status = response.status if response else "?"
+                    if any(h in (page.url or "").lower() for h in LOGIN_HINTS):
+                        login_expired += 1
+                        log(f"{label} 로그인 만료 — {url}")
+                        if login_expired >= 2:
+                            log("[중단] 네이버 로그인이 풀렸어요. 'python3 login_once.py' 로 다시 로그인해 주세요.")
+                            break
+                    else:
+                        ok += 1
+                        log(f"{label} OK({status}) {args.seconds:g}초 체류 — {page.url[:90]}")
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    log(f"{label} 실패({exc.__class__.__name__}) — {url}")
+                time.sleep(args.seconds + random.uniform(0.2, 1.2))
+
+                # 광고 링크가 새 창을 띄우면 정리 (원래 탭만 남김)
+                for extra in context.pages[1:]:
+                    try:
+                        extra.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except KeyboardInterrupt:
+        log("[중단] 사용자가 중지했어요.")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        log(f"[오류] 브라우저 실행 실패({exc.__class__.__name__}): {exc}")
+        if not args.headless:
+            log("       창을 못 여는 환경이면 --headless 를 붙여 다시 실행해 보세요.")
+        return 1
+
+    elapsed = time.time() - started
+    log(f"완료: 성공 {ok} · 실패 {failed} · 로그인만료 {login_expired} · {elapsed:.0f}초")
+    log("=" * 56)
+    if login_expired:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
