@@ -128,6 +128,8 @@ def normalize_images(raw_images, draft_url: str) -> list[dict]:
     """images 항목을 [{'name','url'}] 로 정리합니다. 문자열/딕셔너리 모두 허용."""
     if not raw_images:
         return []
+    if isinstance(raw_images, str):
+        raw_images = [raw_images]
     base_dir = draft_url.rsplit("/", 1)[0] + "/"
     items: list[dict] = []
     seen: set[str] = set()
@@ -598,7 +600,10 @@ def main() -> int:
 
     title = str(draft.get("title") or "").strip()
     body = str(draft.get("body") or "")
-    tags = [str(t).strip() for t in (draft.get("tags") or []) if str(t).strip()]
+    raw_tags = draft.get("tags") or []
+    if isinstance(raw_tags, str):
+        raw_tags = raw_tags.replace("#", " ").split(",")
+    tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     images = normalize_images(draft.get("images"), draft_url)
     if not title or not body.strip():
         log("[중단] draft.json 에 title 또는 body 가 비어 있어요.")
@@ -765,7 +770,7 @@ def main() -> int:
                     pass
                 return 1
             page.wait_for_timeout(1200)
-            if not wait_saved(roots, page, log, timeout=5):
+            if not wait_saved(roots, page, log, timeout=3):
                 # 일부 화면은 '저장' 클릭 후 메뉴에서 '임시저장' 항목을 골라야 합니다.
                 if maybe_choose_temp_save_menu(roots, log):
                     page.wait_for_timeout(1000)
