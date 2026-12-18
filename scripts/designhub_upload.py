@@ -240,10 +240,25 @@ def is_logged_out(page) -> bool:
 # ------------------------------------------------------------
 # '제출 예정' 목록 화면
 # ------------------------------------------------------------
-def open_submission_list(page, log) -> bool:
-    """왼쪽 메뉴의 '제출 예정'을 눌러 목록 화면을 엽니다."""
-    for role in ("link", "button"):
-        el = _visible_role(page, role, r"제출\s*예정")
+def open_submission_list(page, log, timeout_s: float = 12.0) -> bool:
+    """왼쪽 메뉴의 '제출 예정'을 눌러 목록 화면을 엽니다. (메뉴가 그려질 때까지 잠시 기다림)"""
+    end = time.time() + timeout_s
+    while time.time() < end:
+        for role in ("link", "button"):
+            el = _visible_role(page, role, r"제출\s*예정")
+            if el is not None:
+                try:
+                    el.click(timeout=5000)
+                    page.wait_for_timeout(1800)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=6000)
+                    except Exception:
+                        pass
+                    log(f"[제출 예정] 목록 화면 열기 완료 — {page.url}")
+                    return True
+                except Exception:
+                    pass
+        el = _visible_text(page, r"제출\s*예정")
         if el is not None:
             try:
                 el.click(timeout=5000)
@@ -256,15 +271,7 @@ def open_submission_list(page, log) -> bool:
                 return True
             except Exception:
                 pass
-    el = _visible_text(page, r"제출\s*예정")
-    if el is not None:
-        try:
-            el.click(timeout=5000)
-            page.wait_for_timeout(1800)
-            log(f"[제출 예정] 목록 화면 열기 완료 — {page.url}")
-            return True
-        except Exception:
-            pass
+        page.wait_for_timeout(600)
     log("[제출 예정] 메뉴를 찾지 못했어요.")
     return False
 
@@ -418,6 +425,12 @@ def upload_one(page, item: dict, log) -> str:
         log(f"  [업로드] {name}: 파일을 첨부할 방법을 찾지 못했어요 (input[type=file] / 파일 선택 버튼 없음)")
         return "attach_failed"
     result = wait_upload_finish(page, name, log)
+    if result == "done":
+        # 남은 업로드 요청이 끝날 시간을 잠깐 더 줍니다.
+        try:
+            page.wait_for_load_state("networkidle", timeout=8000)
+        except Exception:
+            pass
     log(f"  [업로드] {name}: 결과={result}")
     return result
 
