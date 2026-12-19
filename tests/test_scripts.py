@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import smtplib
 import sqlite3
 import stat
 import sys
@@ -816,6 +817,597 @@ class CardSmsEndToEndTest(unittest.TestCase):
                     conn.execute("INSERT INTO message (text) VALUES ('x')")
             finally:
                 conn.close()
+
+
+# ------------------------------------------------------------
+# card_sms_check.py — 새 카드 문자 Gmail 자동 발송
+# ※ 실제 비밀번호·메일 주소가 아니고 공개 저장소에 올라가도 괜찮은 가짜 값만 사용합니다.
+# ------------------------------------------------------------
+class CardSmsMailTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 19, 10, 0, tzinfo=KST)
+    PW = "abcd efgh ijkl mnop"
+    PW_NORMALIZED = "abcdefghijklmnop"
+
+    def _make_db(self, tmpdir: str) -> pathlib.Path:
+        db_path = pathlib.Path(tmpdir) / "chat.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE message (text TEXT, attributedBody BLOB, date INTEGER, is_from_me INTEGER)"
+        )
+        rows = [
+            # ROWID 1: 10일 전 승인 (첫 실행 2일 창 밖)
+            (1, SAMPLE_OLD_CYCLE, None, apple_ns(self.NOW - dt.timedelta(days=10)), 0),
+            # ROWID 2: 상관없는 문자
+            (2, "[Web발신] 택배 도착 안내", None, apple_ns(self.NOW - dt.timedelta(hours=3)), 0),
+            # ROWID 3: 12/18 12:55 승인 (어제)
+            (3, SAMPLE_APPROVAL, None, apple_ns(dt.datetime(2026, 12, 18, 12, 55, tzinfo=KST)), 0),
+            # ROWID 4: 12/18 18:00 승인취소
+            (4, SAMPLE_CANCEL, None, apple_ns(dt.datetime(2026, 12, 18, 18, 0, tzinfo=KST)), 0),
+            # ROWID 5: 내가 보낸 문자 -> 제외
+            (5, SAMPLE_APPROVAL_2, None, apple_ns(self.NOW - dt.timedelta(hours=2)), 1),
+            # ROWID 6: 12/19 09:30 attributedBody 승인
+            (6, None, make_attributed_body(SAMPLE_APPROVAL_2), apple_ns(self.NOW - dt.timedelta(minutes=30)), 0),
+        ]
+        conn.executemany(
+            "INSERT INTO message (ROWID, text, attributedBody, date, is_from_me) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def _paths(self, tmpdir: str) -> dict:
+        base = pathlib.Path(tmpdir)
+        return {
+            "password_path": base / ".home_auto_gmail_app_pw.txt",
+            "last_rowid_path": base / ".home_auto_card_last_rowid.txt",
+            "lock_path": base / ".home_auto_card_mail.lock",
+            "config_path": base / ".home_auto_gmail.json",
+        }
+
+    def _forward(self, db_path: pathlib.Path, paths: dict, **kwargs):
+        kwargs.setdefault("password_path", paths["password_path"])
+        kwargs.setdefault("last_rowid_path", paths["last_rowid_path"])
+        kwargs.setdefault("lock_path", paths["lock_path"])
+        kwargs.setdefault("config_path", paths["config_path"])
+        kwargs.setdefault("now", self.NOW)
+        return card_sms_check.forward_mail(db_path, **kwargs)
+
+    def test_only_new_rowid_emailed_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["last_rowid_path"].write_text("3\n", encoding="utf-8")
+            sent = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = self._forward(db, p, send_func=lambda *args: sent.append(args))
+                # 두 번째 실행: 새 문자가 없으므로 아무것도 안 보냄
+                code2 = self._forward(db, p, send_func=lambda *args: sent.append(args))
+            saved_rowid = card_sms_check.read_last_rowid(p["last_rowid_path"])
+        self.assertEqual(code, 0)
+        self.assertEqual(code2, 0)
+        # ROWID 3 은 이미 보냈고, 4(취소)·6(승인)만 보냄. 5(내가 보낸)·1(과거)·2(상관없음) 제외
+        self.assertEqual(len(sent), 2)
+        self.assertEqual([s[0] for s in sent], [
+            card_sms_check.MAIL_SUBJECT_CANCEL,
+            card_sms_check.MAIL_SUBJECT_APPROVAL,
+        ])
+        self.assertIn(SAMPLE_CANCEL, sent[0][1])
+        self.assertIn(SAMPLE_APPROVAL_2, sent[1][1])
+        for subject, body, sender, recipient, password in sent:
+            self.assertEqual(sender, "iloveshinji@gmail.com")
+            self.assertEqual(recipient, "iloveshinji@gmail.com")
+            self.assertEqual(password, self.PW_NORMALIZED)
+            self.assertNotIn("지난주기매장", body)
+        self.assertEqual(saved_rowid, 6)
+
+    def test_first_run_sends_only_last_two_days_and_sets_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            sent = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = self._forward(db, p, send_func=lambda *args: sent.append(args))
+            self.assertEqual(code, 0)
+            # 10일 전 ROWID 1(지난주기매장)은 안 보내고, 어제 승인·취소 + 오늘 승인 3통
+            self.assertEqual(len(sent), 3)
+            self.assertEqual([s[0] for s in sent], [
+                card_sms_check.MAIL_SUBJECT_APPROVAL,
+                card_sms_check.MAIL_SUBJECT_CANCEL,
+                card_sms_check.MAIL_SUBJECT_APPROVAL,
+            ])
+            for args in sent:
+                self.assertNotIn("지난주기매장", args[1])
+                self.assertNotIn("99,000", args[1])
+            self.assertEqual(card_sms_check.read_last_rowid(p["last_rowid_path"]), 6)
+            again = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code2 = self._forward(db, p, send_func=lambda *args: again.append(args))
+            self.assertEqual(code2, 0)
+            self.assertEqual(again, [])
+
+    def test_failure_does_not_advance_rowid_and_retries_next_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["last_rowid_path"].write_text("3\n", encoding="utf-8")
+            sent = []
+            calls = {"n": 0}
+
+            def flaky(subject, body, sender, recipient, password):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise smtplib.SMTPServerDisconnected("boom")
+                sent.append(subject)
+
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = self._forward(db, p, send_func=flaky)
+            self.assertEqual(code, 1)
+            self.assertEqual(sent, [card_sms_check.MAIL_SUBJECT_CANCEL])
+            # 성공한 ROWID 4 까지만 저장 -> 실패한 ROWID 6 은 다음 실행에서 다시 시도
+            self.assertEqual(card_sms_check.read_last_rowid(p["last_rowid_path"]), 4)
+            sent2 = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code2 = self._forward(db, p, send_func=lambda *args: sent2.append(args[0]))
+            self.assertEqual(code2, 0)
+            self.assertEqual(sent2, [card_sms_check.MAIL_SUBJECT_APPROVAL])
+            self.assertEqual(card_sms_check.read_last_rowid(p["last_rowid_path"]), 6)
+
+    def test_first_run_failure_keeps_rowid_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+
+            def fail(*args):
+                raise smtplib.SMTPException("down")
+
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = self._forward(db, p, send_func=fail)
+            self.assertEqual(code, 1)
+            # 한 통도 못 보냈으니 기준 위치를 저장하지 않아 다음 실행에서 다시 시도
+            self.assertFalse(p["last_rowid_path"].exists())
+
+    def test_missing_password_file_exits_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            out = io.StringIO()
+            with mock.patch.object(card_sms_check, "GMAIL_PW_FILE", p["password_path"]), \
+                    mock.patch.object(card_sms_check, "LAST_ROWID_FILE", p["last_rowid_path"]), \
+                    mock.patch.object(card_sms_check, "MAIL_LOCK_FILE", p["lock_path"]), \
+                    mock.patch.object(card_sms_check, "GMAIL_CONFIG_FILE", p["config_path"]), \
+                    mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.main(["--mail", "--db", str(db)])
+        self.assertEqual(code, 3)
+        text = out.getvalue()
+        self.assertIn("--setup-mail", text)
+        self.assertIn("앱 비밀번호", text)
+        self.assertIn("아직 없어요", text)
+        self.assertFalse(p["last_rowid_path"].exists())
+
+    def test_mail_uses_smtp_ssl_and_sends_expected_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["last_rowid_path"].write_text("2\n", encoding="utf-8")
+            created = []
+
+            class FakeSMTP:
+                def __init__(self, host, port, context=None, timeout=None):
+                    self.host = host
+                    self.port = port
+                    self.context = context
+                    self.timeout = timeout
+                    self.logins = []
+                    self.sent = []
+                    created.append(self)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def login(self, user, password):
+                    self.logins.append((user, password))
+
+                def send_message(self, message):
+                    self.sent.append(message)
+
+            out = io.StringIO()
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", FakeSMTP), \
+                    mock.patch.object(sys, "stdout", out):
+                code = self._forward(db, p)
+            saved_rowid = card_sms_check.read_last_rowid(p["last_rowid_path"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 3)
+        for server in created:
+            self.assertEqual(server.host, "smtp.gmail.com")
+            self.assertEqual(server.port, 465)
+            self.assertEqual(server.logins, [("iloveshinji@gmail.com", self.PW_NORMALIZED)])
+        messages = [m for server in created for m in server.sent]
+        self.assertEqual([m["Subject"] for m in messages], [
+            "[법인카드] 현대카드 승인",
+            "[법인카드] 현대카드 승인취소",
+            "[법인카드] 현대카드 승인",
+        ])
+        for message in messages:
+            self.assertEqual(message["From"], "iloveshinji@gmail.com")
+            self.assertEqual(message["To"], "iloveshinji@gmail.com")
+            self.assertTrue(message["Date"])
+        self.assertIn(SAMPLE_APPROVAL, messages[0].get_content())
+        self.assertIn("2026-12-18 12:55:00 (KST)", messages[0].get_content())
+        self.assertIn("구분: 승인\n", messages[0].get_content())
+        self.assertIn(SAMPLE_CANCEL, messages[1].get_content())
+        self.assertIn("구분: 승인취소", messages[1].get_content())
+        self.assertIn(SAMPLE_APPROVAL_2, messages[2].get_content())
+        self.assertIn("2026-12-19 09:30:00 (KST)", messages[2].get_content())
+        self.assertIn("📧 전송:", out.getvalue())
+        self.assertEqual(saved_rowid, 6)
+
+    def test_to_argument_and_config_json_override_recipient(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["config_path"].write_text(json.dumps({"to": "config@example.com"}), encoding="utf-8")
+            sent = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = self._forward(db, p, to_arg="cli@example.com",
+                                     send_func=lambda *args: sent.append(args))
+            self.assertEqual(code, 0)
+            self.assertTrue(sent)
+            # --to 가 설정 파일보다 우선
+            self.assertEqual(sent[0][3], "cli@example.com")
+
+            p["last_rowid_path"].unlink()
+            sent2 = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code2 = self._forward(db, p, send_func=lambda *args: sent2.append(args))
+            self.assertEqual(code2, 0)
+            self.assertTrue(sent2)
+            # --to 가 없으면 ~/.home_auto_gmail.json 의 to
+            self.assertEqual(sent2[0][3], "config@example.com")
+
+    def test_overlapping_run_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp)
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            handle = card_sms_check.acquire_mail_lock(p["lock_path"])
+            self.assertIsNotNone(handle)
+            try:
+                sent = []
+                out = io.StringIO()
+                with mock.patch.object(sys, "stdout", out):
+                    code = self._forward(db, p, send_func=lambda *args: sent.append(args))
+            finally:
+                handle.close()
+            self.assertEqual(code, 0)
+            self.assertEqual(sent, [])
+            self.assertIn("건너뜁니다", out.getvalue())
+
+
+class CardSmsMailFormatTest(unittest.TestCase):
+    WHEN = dt.datetime(2026, 12, 18, 12, 55, tzinfo=KST)
+
+    def test_subject_approval_and_cancel(self):
+        approval = card_sms_check.parse_hyundai_6142_sms(SAMPLE_APPROVAL, self.WHEN)
+        cancel = card_sms_check.parse_hyundai_6142_sms(SAMPLE_CANCEL, self.WHEN)
+        cancel_minus = card_sms_check.parse_hyundai_6142_sms(SAMPLE_CANCEL_MINUS, self.WHEN)
+        self.assertEqual(card_sms_check.build_mail_subject(approval), "[법인카드] 현대카드 승인")
+        self.assertEqual(card_sms_check.build_mail_subject(cancel), "[법인카드] 현대카드 승인취소")
+        self.assertEqual(card_sms_check.build_mail_subject(cancel_minus), "[법인카드] 현대카드 승인취소")
+        self.assertEqual(card_sms_check.build_mail_subject(None), "[법인카드] 현대카드 승인")
+
+    def test_body_preserves_exact_sms_and_timestamp(self):
+        tx = card_sms_check.parse_hyundai_6142_sms(SAMPLE_APPROVAL, self.WHEN)
+        body = card_sms_check.build_mail_body(SAMPLE_APPROVAL, self.WHEN, tx)
+        self.assertIn(SAMPLE_APPROVAL, body)
+        self.assertIn("— 문자 원문 —\n" + SAMPLE_APPROVAL, body)
+        self.assertIn("2026-12-18 12:55:00 (KST)", body)
+        self.assertIn("구분: 승인", body)
+        self.assertIn("금액: 12,300원", body)
+        self.assertIn("가맹점: 테스트카페", body)
+        self.assertIn("잔여한도: 4,987,700원", body)
+
+        tx_cancel = card_sms_check.parse_hyundai_6142_sms(SAMPLE_CANCEL, self.WHEN)
+        body_cancel = card_sms_check.build_mail_body(SAMPLE_CANCEL, self.WHEN, tx_cancel)
+        self.assertIn("구분: 승인취소", body_cancel)
+        self.assertIn(SAMPLE_CANCEL, body_cancel)
+
+        body_no_time = card_sms_check.build_mail_body(SAMPLE_CANCEL, None, tx_cancel)
+        self.assertIn("(알 수 없음)", body_no_time)
+        self.assertIn(SAMPLE_CANCEL, body_no_time)
+
+    def test_select_card_messages_skips_non_transactions_and_unrelated(self):
+        messages = [
+            {"rowid": 1, "datetime": None, "text": "[Web발신] 택배 도착 안내"},
+            {"rowid": 2, "datetime": None, "text": "MY COMPANY 6142 안내문"},
+            {"rowid": 3, "datetime": self.WHEN, "text": SAMPLE_APPROVAL},
+        ]
+        selected = card_sms_check.select_card_messages(messages)
+        self.assertEqual([m["rowid"] for m in selected], [3])
+        self.assertEqual(selected[0]["tx"]["amount"], 12300)
+        self.assertEqual(selected[0]["tx"]["merchant"], "테스트카페")
+
+    def test_summary_line(self):
+        tx = card_sms_check.parse_hyundai_6142_sms(SAMPLE_APPROVAL, self.WHEN)
+        line = card_sms_check.format_mail_summary_line({"datetime": self.WHEN, "tx": tx})
+        self.assertIn("2026-12-18 12:55 승인", line)
+        self.assertIn("테스트카페", line)
+        self.assertIn("12,300원", line)
+
+
+class CardSmsMailSetupTest(unittest.TestCase):
+    def test_setup_mail_saves_0600_and_verifies_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            pw_path = base / ".home_auto_gmail_app_pw.txt"
+            tester_calls = []
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.setup_mail(
+                    password_path=pw_path,
+                    config_path=base / "missing.json",
+                    ask_fn=lambda prompt: "abcd efgh ijkl mnop",
+                    confirm_fn=lambda prompt: "",
+                    login_tester=lambda user, pw: (
+                        tester_calls.append((user, pw)) or ("ok", "Gmail 로그인 성공!")
+                    ),
+                )
+            exists = pw_path.exists()
+            mode = stat.S_IMODE(pw_path.stat().st_mode) if exists else None
+            saved_text = pw_path.read_text(encoding="utf-8").strip() if exists else ""
+        self.assertEqual(code, 0)
+        self.assertTrue(exists)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(saved_text, "abcdefghijklmnop")
+        self.assertEqual(tester_calls, [("iloveshinji@gmail.com", "abcdefghijklmnop")])
+        self.assertIn("저장 완료", out.getvalue())
+        self.assertIn("Gmail 로그인 성공", out.getvalue())
+        self.assertIn("--install-cron", out.getvalue())
+
+    def test_setup_mail_reprompts_until_16_chars(self):
+        answers = iter(["short", "", "abcd efgh ijkl mnop"])
+        prompts = []
+
+        def ask(prompt):
+            prompts.append(prompt)
+            return next(answers)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_path = pathlib.Path(tmp) / ".pw"
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.setup_mail(
+                    password_path=pw_path,
+                    config_path=pathlib.Path(tmp) / "missing.json",
+                    ask_fn=ask,
+                    confirm_fn=lambda prompt: "n",
+                )
+            saved_text = pw_path.read_text(encoding="utf-8").strip() if pw_path.exists() else ""
+        self.assertEqual(code, 0)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(saved_text, "abcdefghijklmnop")
+        self.assertIn("16자리여야 하는데 5자리", out.getvalue())
+        self.assertIn("비어 있어요", out.getvalue())
+
+    def test_setup_mail_gives_up_after_three_bad_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_path = pathlib.Path(tmp) / ".pw"
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.setup_mail(
+                    password_path=pw_path,
+                    config_path=pathlib.Path(tmp) / "missing.json",
+                    ask_fn=lambda prompt: "too-short",
+                    confirm_fn=lambda prompt: "n",
+                )
+        self.assertEqual(code, 1)
+        self.assertFalse(pw_path.exists())
+
+    def test_setup_mail_auth_failure_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_path = pathlib.Path(tmp) / ".pw"
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.setup_mail(
+                    password_path=pw_path,
+                    config_path=pathlib.Path(tmp) / "missing.json",
+                    ask_fn=lambda prompt: "abcdefghijklmnop",
+                    confirm_fn=lambda prompt: "y",
+                    login_tester=lambda user, pw: ("auth", "앱 비밀번호가 맞지 않아요"),
+                )
+            exists = pw_path.exists()
+        self.assertEqual(code, 1)
+        self.assertTrue(exists)
+        self.assertIn("맞지 않아요", out.getvalue())
+
+    def test_setup_mail_skips_login_test_when_declined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_path = pathlib.Path(tmp) / ".pw"
+            calls = []
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                code = card_sms_check.setup_mail(
+                    password_path=pw_path,
+                    config_path=pathlib.Path(tmp) / "missing.json",
+                    ask_fn=lambda prompt: "abcdefghijklmnop",
+                    confirm_fn=lambda prompt: "n",
+                    login_tester=lambda user, pw: calls.append((user, pw)) or ("ok", "ok"),
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+
+    def test_save_app_password_permissions_and_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_path = pathlib.Path(tmp) / ".home_auto_gmail_app_pw.txt"
+            card_sms_check.save_app_password(" abcd efgh\n ijkl mnop ", pw_path)
+            self.assertEqual(stat.S_IMODE(pw_path.stat().st_mode), 0o600)
+            self.assertEqual(pw_path.read_text(encoding="utf-8"), "abcdefghijklmnop\n")
+            self.assertEqual(card_sms_check.load_app_password(pw_path), "abcdefghijklmnop")
+            self.assertIsNone(card_sms_check.load_app_password(pw_path.parent / "nope.txt"))
+            pw_path.write_text("  \n", encoding="utf-8")
+            self.assertIsNone(card_sms_check.load_app_password(pw_path))
+
+    def test_config_and_to_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = pathlib.Path(tmp) / ".home_auto_gmail.json"
+            cfg.write_text(json.dumps({"to": "other@example.com"}), encoding="utf-8")
+            self.assertEqual(
+                card_sms_check.resolve_mail_addresses(None, card_sms_check.load_mail_config(cfg)),
+                ("iloveshinji@gmail.com", "other@example.com"),
+            )
+            self.assertEqual(
+                card_sms_check.resolve_mail_addresses("third@example.com", card_sms_check.load_mail_config(cfg)),
+                ("iloveshinji@gmail.com", "third@example.com"),
+            )
+            cfg.write_text(json.dumps({"user": "me@gmail.com", "from": "x@example.com"}), encoding="utf-8")
+            self.assertEqual(
+                card_sms_check.resolve_mail_addresses(None, card_sms_check.load_mail_config(cfg)),
+                ("me@gmail.com", "iloveshinji@gmail.com"),
+            )
+            cfg.write_text("{broken", encoding="utf-8")
+            self.assertEqual(card_sms_check.load_mail_config(cfg), {})
+            self.assertEqual(
+                card_sms_check.resolve_mail_addresses(None, {}),
+                ("iloveshinji@gmail.com", "iloveshinji@gmail.com"),
+            )
+
+    def test_test_smtp_login_classifies_errors(self):
+        class AuthFailSMTP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def login(self, user, password):
+                raise smtplib.SMTPAuthenticationError(535, b"bad")
+
+        class NetFailSMTP:
+            def __init__(self, *args, **kwargs):
+                raise OSError("network down")
+
+        with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", AuthFailSMTP):
+            status, _ = card_sms_check.test_smtp_login("iloveshinji@gmail.com", "x" * 16)
+        self.assertEqual(status, "auth")
+        with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", NetFailSMTP):
+            status, detail = card_sms_check.test_smtp_login("iloveshinji@gmail.com", "x" * 16)
+        self.assertEqual(status, "error")
+        self.assertIn("연결하지 못했어요", detail)
+
+
+class CardSmsMailCronTest(unittest.TestCase):
+    def test_build_cron_line(self):
+        line = card_sms_check.build_mail_cron_line(
+            pathlib.Path("/Users/brian/Downloads/macbook-automation"), "/usr/bin/python3"
+        )
+        self.assertEqual(
+            line,
+            "* * * * * cd '/Users/brian/Downloads/macbook-automation' && '/usr/bin/python3' "
+            "card_sms_check.py --mail >> logs/card_mail.log 2>&1",
+        )
+
+    def test_merge_is_idempotent_and_keeps_naver_click(self):
+        existing = "\n".join(
+            [
+                "15 8 * * * cd '/Users/brian/Downloads/macbook-automation' && /usr/bin/env python3 naver_click.py >> logs/cron.log 2>&1",
+                "* * * * * cd '/old/path' && 'python3' card_sms_check.py --mail >> logs/card_mail.log 2>&1",
+                "0 3 * * * /bin/echo other",
+            ]
+        )
+        new_line = card_sms_check.build_mail_cron_line(
+            "/Users/brian/Downloads/macbook-automation", "/opt/homebrew/bin/python3"
+        )
+        merged = card_sms_check.merge_cron_lines(existing, new_line)
+        lines = merged.strip().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("naver_click.py", lines[0])
+        self.assertEqual(lines[1], "0 3 * * * /bin/echo other")
+        self.assertEqual(lines[2], new_line)
+        self.assertNotIn("/old/path", merged)
+        # 다시 합쳐도 같은 결과(한 줄만)
+        self.assertEqual(card_sms_check.merge_cron_lines(merged, new_line), merged)
+        # 기존 crontab 이 비어 있어도 한 줄
+        self.assertEqual(card_sms_check.merge_cron_lines("", new_line), new_line + "\n")
+
+    def test_install_mail_cron_roundtrip_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            existing = "15 8 * * * cd '/x' && python3 naver_click.py >> logs/cron.log 2>&1\n"
+            state = {"crontab": existing}
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd == ["crontab", "-l"]:
+                    return types.SimpleNamespace(returncode=0, stdout=state["crontab"], stderr="")
+                if cmd == ["crontab", "-"]:
+                    state["crontab"] = kwargs["input"]
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(cmd)
+
+            out = io.StringIO()
+            with mock.patch.object(card_sms_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", out):
+                code1 = card_sms_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+                code2 = card_sms_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+            logs_made = (base / "logs").is_dir()
+        self.assertEqual(code1, 0)
+        self.assertEqual(code2, 0)
+        self.assertTrue(logs_made)
+        lines = state["crontab"].strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("naver_click.py", lines[0])
+        self.assertIn("* * * * * cd '", lines[1])
+        self.assertIn(f"'{base}'", lines[1])
+        self.assertIn("'/usr/bin/python3' card_sms_check.py --mail >> logs/card_mail.log 2>&1", lines[1])
+        self.assertEqual(calls[0][0], ["crontab", "-l"])
+        self.assertIn("등록 완료", out.getvalue())
+
+    def test_install_mail_cron_when_no_crontab_yet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            state = {"crontab": None}
+
+            def fake_run(cmd, **kwargs):
+                if cmd == ["crontab", "-l"]:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="crontab: no crontab for brian")
+                if cmd == ["crontab", "-"]:
+                    state["crontab"] = kwargs["input"]
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(cmd)
+
+            with mock.patch.object(card_sms_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                code = card_sms_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+        self.assertEqual(code, 0)
+        lines = state["crontab"].strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("card_sms_check.py --mail", lines[0])
+
+    def test_install_mail_cron_reports_permission_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+
+            def fake_run(cmd, **kwargs):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="crontab: operation not permitted")
+
+            out = io.StringIO()
+            with mock.patch.object(card_sms_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+        self.assertEqual(code, 1)
+        self.assertIn("전체 디스크 접근 권한", out.getvalue())
 
 
 class TelegramCardCommandTest(unittest.TestCase):
