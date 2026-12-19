@@ -8,10 +8,13 @@ playwright 가 설치되지 않은 환경에서도 돌도록, import 전에 가�
 """
 from __future__ import annotations
 
+import datetime as dt
 import importlib
+import io
 import json
 import os
 import pathlib
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -46,6 +49,8 @@ naver_click = load("naver_click")
 adpost_check = load("adpost_check")
 naver_blog_draft = load("naver_blog_draft")
 designhub_upload = load("designhub_upload")
+card_sms_check = load("card_sms_check")
+telegram_bot = load("telegram_bot")
 
 STEALTH_FLAG = "--disable-blink-features=AutomationControlled"
 
@@ -533,6 +538,381 @@ class CookieBackupTest(unittest.TestCase):
                     mock.patch.object(naver_click, "CHROME_APP", pathlib.Path("/nope/Chrome.app")):
                 naver_click.launch_context(fake, headless=True)
             self.assertEqual(ctx.added, [])
+
+
+# ------------------------------------------------------------
+# card_sms_check.py — 법인카드(6142) 문자 파싱
+# ※ 공개 저장소에 실제 사용 내역이 들어가지 않도록 모든 예시는 가짜(테스트용) 값입니다.
+# ------------------------------------------------------------
+KST = card_sms_check.KST
+SAMPLE_APPROVAL = (
+    "[Web발신]\nMY COMPANY 6142 승인\n홍*동님\n12,300원 일시불\n테스트카페\n잔여한도4,987,700원"
+)
+SAMPLE_APPROVAL_2 = (
+    "[Web발신]\nMY COMPANY 6142 승인\n홍*동님\n25,000원 일시불\n테스트식당\n잔여한도4,962,700원"
+)
+SAMPLE_CANCEL = (
+    "[Web발신]\nMY COMPANY 6142 승인취소\n홍*동님\n12,300원 일시불\n테스트카페\n잔여한도4,975,000원"
+)
+SAMPLE_CANCEL_MINUS = (
+    "[Web발신]\nMY COMPANY 6142 취소\n홍*동님\n-12,300원 일시불\n테스트카페\n잔여한도5,000,000원"
+)
+SAMPLE_OLD_CYCLE = (
+    "[Web발신]\nMY COMPANY 6142 승인\n홍*동님\n99,000원 일시불\n지난주기매장\n잔여한도4,999,999원"
+)
+
+
+def make_attributed_body(text: str) -> bytes:
+    """macOS Ventura+ chat.db 의 attributedBody(typedstream) 모양의 바이트를 만듭니다."""
+    payload = text.encode("utf-8")
+    length = len(payload)
+    if length < 0x80:
+        length_bytes = bytes([length])
+    elif length < 0x10000:
+        length_bytes = b"\x81" + length.to_bytes(2, "little")
+    else:
+        length_bytes = b"\x82" + length.to_bytes(4, "little")
+    return (
+        b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@"
+        b"\x84\x84\x84\x12NSAttributedString\x00"
+        b"\x84\x84\x08NSObject\x00\x85\x92"
+        b"\x84\x84\x84\x08NSString\x01\x94\x84\x01\x2b"
+        + length_bytes
+        + payload
+        + b"\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00"
+    )
+
+
+def apple_ns(when: dt.datetime) -> int:
+    return int((when.timestamp() - card_sms_check.APPLE_EPOCH_OFFSET) * 1_000_000_000)
+
+
+class ExtractMessageTextTest(unittest.TestCase):
+    def test_plain_text_returned(self):
+        self.assertEqual(
+            card_sms_check.extract_message_text("  " + SAMPLE_APPROVAL + "  ", None),
+            SAMPLE_APPROVAL,
+        )
+
+    def test_plain_text_wins_over_attributed_body(self):
+        self.assertEqual(
+            card_sms_check.extract_message_text("텍스트 우선", make_attributed_body(SAMPLE_APPROVAL)),
+            "텍스트 우선",
+        )
+
+    def test_attributed_body_with_short_length(self):
+        blob = make_attributed_body(SAMPLE_APPROVAL)
+        self.assertLess(len(SAMPLE_APPROVAL.encode("utf-8")), 0x80)
+        self.assertEqual(card_sms_check.extract_message_text(None, blob), SAMPLE_APPROVAL)
+
+    def test_attributed_body_with_two_byte_length(self):
+        long_text = SAMPLE_APPROVAL + " / " + "추가안내문구" * 20
+        self.assertGreaterEqual(len(long_text.encode("utf-8")), 0x80)
+        self.assertLess(len(long_text.encode("utf-8")), 0x10000)
+        blob = make_attributed_body(long_text)
+        self.assertEqual(card_sms_check.extract_message_text(None, blob), long_text)
+
+    def test_attributed_body_without_typedstream_marker_falls_back(self):
+        # 구조 표식 없이 본문 조각만 들어 있는 경우에도 읽을 수 있는 가장 긴 한국어 조각을 꺼냅니다.
+        blob = b"\x04\x0bstreamtyped\x84\x84NSObject\x00" + SAMPLE_APPROVAL.encode("utf-8") + b"\x00\x01"
+        self.assertEqual(card_sms_check.extract_message_text(None, blob), SAMPLE_APPROVAL)
+
+    def test_empty_inputs(self):
+        self.assertEqual(card_sms_check.extract_message_text(None, None), "")
+        self.assertEqual(card_sms_check.extract_message_text("   ", b""), "")
+        self.assertEqual(card_sms_check.extract_message_text(None, b"\x00\x01\x02"), "")
+
+
+class ParseHyundai6142Test(unittest.TestCase):
+    def test_approval(self):
+        when = dt.datetime(2026, 12, 18, 12, 55, tzinfo=KST)
+        tx = card_sms_check.parse_hyundai_6142_sms(SAMPLE_APPROVAL, when)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["datetime"], when)
+        self.assertEqual(tx["amount"], 12300)
+        self.assertFalse(tx["is_cancel"])
+        self.assertEqual(tx["merchant"], "테스트카페")
+        self.assertEqual(tx["remaining_limit"], 4987700)
+
+    def test_cancel_with_approved_cancel_header(self):
+        tx = card_sms_check.parse_hyundai_6142_sms(SAMPLE_CANCEL)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["amount"], 12300)
+        self.assertTrue(tx["is_cancel"])
+        self.assertEqual(tx["merchant"], "테스트카페")
+        self.assertEqual(tx["remaining_limit"], 4975000)
+
+    def test_cancel_with_negative_amount(self):
+        tx = card_sms_check.parse_hyundai_6142_sms(SAMPLE_CANCEL_MINUS)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["amount"], 12300)
+        self.assertTrue(tx["is_cancel"])
+        self.assertEqual(tx["merchant"], "테스트카페")
+        self.assertEqual(tx["remaining_limit"], 5000000)
+
+    def test_keyword_is_case_insensitive(self):
+        text = SAMPLE_APPROVAL.replace("MY COMPANY 6142", "my company 6142")
+        tx = card_sms_check.parse_hyundai_6142_sms(text)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["amount"], 12300)
+        self.assertIsNone(tx["datetime"])
+
+    def test_other_message_returns_none(self):
+        self.assertIsNone(card_sms_check.parse_hyundai_6142_sms("[Web발신] 택배 도착 안내 010-0000-0000"))
+        self.assertIsNone(card_sms_check.parse_hyundai_6142_sms("MY COMPANY 6142 안내문"))
+        self.assertIsNone(card_sms_check.parse_hyundai_6142_sms(""))
+
+    def test_merchant_on_same_line(self):
+        text = "[Web발신]\nMY COMPANY 6142 승인\n홍*동님\n7,000원 일시불 테스트분식\n잔여한도4,900,000원"
+        tx = card_sms_check.parse_hyundai_6142_sms(text)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["amount"], 7000)
+        self.assertEqual(tx["merchant"], "테스트분식")
+        self.assertEqual(tx["remaining_limit"], 4900000)
+
+
+class CardSmsTimeAndCycleTest(unittest.TestCase):
+    def test_apple_timestamp_nanoseconds_and_seconds(self):
+        when = dt.datetime(2026, 12, 18, 12, 55, tzinfo=KST)
+        seconds = (when - dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)).total_seconds()
+        self.assertEqual(card_sms_check.apple_ts_to_kst(int(seconds * 1_000_000_000)), when)
+        self.assertEqual(card_sms_check.apple_ts_to_kst(int(seconds)), when)
+        self.assertIsNone(card_sms_check.apple_ts_to_kst(None))
+        self.assertIsNone(card_sms_check.apple_ts_to_kst(0))
+
+    def test_cycle_bounds(self):
+        self.assertEqual(
+            card_sms_check.current_cycle_bounds(dt.date(2026, 12, 19)),
+            (dt.date(2026, 12, 16), dt.date(2027, 1, 15)),
+        )
+        self.assertEqual(
+            card_sms_check.current_cycle_bounds(dt.date(2026, 12, 16)),
+            (dt.date(2026, 12, 16), dt.date(2027, 1, 15)),
+        )
+        self.assertEqual(
+            card_sms_check.current_cycle_bounds(dt.date(2026, 12, 15)),
+            (dt.date(2026, 11, 16), dt.date(2026, 12, 15)),
+        )
+        self.assertEqual(
+            card_sms_check.current_cycle_bounds(dt.date(2027, 1, 5)),
+            (dt.date(2026, 12, 16), dt.date(2027, 1, 15)),
+        )
+        self.assertEqual(
+            card_sms_check.current_cycle_bounds(dt.date(2027, 1, 16)),
+            (dt.date(2027, 1, 16), dt.date(2027, 2, 15)),
+        )
+
+
+class CardSmsEndToEndTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 19, 10, 0, tzinfo=KST)
+
+    def _make_db(self, tmpdir: str) -> pathlib.Path:
+        db_path = pathlib.Path(tmpdir) / "chat.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE message (text TEXT, attributedBody BLOB, date INTEGER, is_from_me INTEGER)"
+        )
+        rows = [
+            # 이번 주기(12/16~01/15) 승인 2건 + 취소 1건
+            (SAMPLE_APPROVAL, None, apple_ns(dt.datetime(2026, 12, 16, 6, 2, tzinfo=KST)), 0),
+            (None, make_attributed_body(SAMPLE_APPROVAL_2),
+             apple_ns(dt.datetime(2026, 12, 18, 12, 55, tzinfo=KST)), 0),
+            (SAMPLE_CANCEL, None, apple_ns(dt.datetime(2026, 12, 19, 8, 30, tzinfo=KST)), 0),
+            # 지난 주기(12/15) -> --cycle 에서는 제외
+            (SAMPLE_OLD_CYCLE, None, apple_ns(dt.datetime(2026, 12, 15, 21, 59, tzinfo=KST)), 0),
+            # 내가 보낸 문자 -> 제외
+            ("MY COMPANY 6142 승인 친구에게 보낸 문자", None,
+             apple_ns(dt.datetime(2026, 12, 17, 10, 0, tzinfo=KST)), 1),
+            # 상관없는 문자 -> 제외
+            ("[Web발신] 택배 도착 안내", None, apple_ns(dt.datetime(2026, 12, 17, 11, 0, tzinfo=KST)), 0),
+        ]
+        conn.executemany(
+            "INSERT INTO message (text, attributedBody, date, is_from_me) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_cycle_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = self._make_db(tmp)
+            report = card_sms_check.build_report(db_path, cycle=True, now=self.NOW)
+        self.assertIn("이번 주기 (16일~15일)", report)
+        self.assertIn("12/16~01/15", report)
+        self.assertIn("순수 사용액: 25,000원 (승인 2건 · 취소 1건)", report)
+        self.assertIn("최신 잔여한도: 4,975,000원", report)
+        self.assertIn("12/16 06:02 · 테스트카페 · 12,300원", report)
+        self.assertIn("12/18 12:55 · 테스트식당 · 25,000원", report)
+        self.assertIn("12/19 08:30 · 테스트카페 · -12,300원 (취소)", report)
+        # 지난 주기 · 내가 보낸 · 상관없는 문자는 빠져야 함
+        self.assertNotIn("지난주기매장", report)
+        self.assertNotIn("99,000원", report)
+        self.assertNotIn("친구에게", report)
+        self.assertNotIn("택배", report)
+        # 시간순 정렬
+        self.assertLess(report.index("12/16 06:02"), report.index("12/18 12:55"))
+        self.assertLess(report.index("12/18 12:55"), report.index("12/19 08:30"))
+
+    def test_days_report_filters_by_recent_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = self._make_db(tmp)
+            report = card_sms_check.build_report(db_path, days=3, now=self.NOW)
+        self.assertIn("최근 3일", report)
+        self.assertIn("12/18 12:55 · 테스트식당 · 25,000원", report)
+        self.assertIn("12/19 08:30 · 테스트카페 · -12,300원 (취소)", report)
+        self.assertNotIn("12/16 06:02", report)
+        self.assertIn("순수 사용액: 12,700원 (승인 1건 · 취소 1건)", report)
+
+    def test_empty_window_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = self._make_db(tmp)
+            report = card_sms_check.build_report(
+                db_path, cycle=True, now=dt.datetime(2027, 2, 1, 9, 0, tzinfo=KST)
+            )
+        self.assertIn("이번 주기 (16일~15일)", report)
+        self.assertIn("승인·취소 문자가 없어요", report)
+        self.assertNotIn("📋 내역", report)
+
+    def test_main_prints_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = self._make_db(tmp)
+            out = io.StringIO()
+            with mock.patch.object(card_sms_check, "build_report", return_value="REPORT-BODY") as build, \
+                    mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.main(["--db", str(db_path), "--cycle"])
+        self.assertEqual(code, 0)
+        self.assertIn("REPORT-BODY", out.getvalue())
+        build.assert_called_once_with(db_path, cycle=True, days=card_sms_check.DEFAULT_DAYS)
+
+    def test_main_missing_db_exits_2_with_guide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "chat.db"
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.main(["--db", str(missing), "--cycle"])
+        self.assertEqual(code, 2)
+        text = out.getvalue()
+        self.assertIn("전체 디스크 접근 권한", text)
+        self.assertIn("터미널(Terminal)", text)
+        self.assertIn("시스템 설정", text)
+
+    def test_main_operational_error_exits_2_with_guide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = pathlib.Path(tmp) / "chat.db"
+            broken.write_bytes(b"this is not a sqlite database")
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = card_sms_check.main(["--db", str(broken), "--cycle"])
+        self.assertEqual(code, 2)
+        self.assertIn("전체 디스크 접근 권한", out.getvalue())
+
+    def test_db_is_opened_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = self._make_db(tmp)
+            conn = card_sms_check.open_messages_db(db_path)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("INSERT INTO message (text) VALUES ('x')")
+            finally:
+                conn.close()
+
+
+class TelegramCardCommandTest(unittest.TestCase):
+    def test_card_command_registered(self):
+        entry = telegram_bot.SCRIPTS.get("card")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["script"], "card_sms_check.py")
+        self.assertEqual(entry["label"], "/card")
+        self.assertEqual(entry.get("args"), ["--cycle"])
+        self.assertEqual(entry.get("timeout"), 60)
+        self.assertFalse(entry.get("lock", True))
+        self.assertTrue((SCRIPTS_DIR / "card_sms_check.py").exists())
+
+    def test_help_text_lists_card(self):
+        self.assertIn("/card", telegram_bot.HELP_TEXT)
+        self.assertIn("card_sms_check.py", telegram_bot.HELP_TEXT)
+
+    def test_other_commands_keep_default_lock_and_timeout(self):
+        self.assertTrue(telegram_bot.SCRIPTS["click"].get("lock", True))
+        self.assertEqual(telegram_bot.script_timeout("click"), telegram_bot.RUN_TIMEOUT)
+        self.assertEqual(telegram_bot.script_timeout("card"), 60)
+
+    def test_handle_update_routes_card_to_start_job(self):
+        update = {
+            "message": {
+                "message_id": 7,
+                "chat": {"id": 42, "type": "private"},
+                "text": "/card",
+            }
+        }
+        with mock.patch.object(telegram_bot, "read_allowed_chat_id", return_value=42), \
+                mock.patch.object(telegram_bot, "start_job") as start_job, \
+                mock.patch.object(telegram_bot, "send_message"), \
+                mock.patch.object(telegram_bot, "bot_log"):
+            telegram_bot.handle_update("TOKEN", update)
+        start_job.assert_called_once_with("TOKEN", "card", 42, 7)
+
+    def test_start_job_card_skips_lock(self):
+        with mock.patch.object(telegram_bot, "acquire_lock") as acquire_lock, \
+                mock.patch.object(telegram_bot, "send_message") as send_message, \
+                mock.patch.object(telegram_bot.threading, "Thread") as thread_cls, \
+                mock.patch.object(telegram_bot, "bot_log"):
+            telegram_bot.start_job("TOKEN", "card", 42, 7)
+        acquire_lock.assert_not_called()
+        thread_cls.return_value.start.assert_called_once()
+        send_message.assert_called_once()
+
+    def test_start_job_locked_command_still_uses_lock(self):
+        with mock.patch.object(telegram_bot, "acquire_lock", return_value=False) as acquire_lock, \
+                mock.patch.object(telegram_bot, "lock_summary", return_value="" ), \
+                mock.patch.object(telegram_bot, "send_message") as send_message, \
+                mock.patch.object(telegram_bot.threading, "Thread") as thread_cls, \
+                mock.patch.object(telegram_bot, "bot_log"):
+            telegram_bot.start_job("TOKEN", "click", 42, 7)
+        acquire_lock.assert_called_once_with("click")
+        thread_cls.assert_not_called()
+        send_message.assert_called_once()
+
+    def test_run_script_job_card_passes_cycle_and_no_lock(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["timeout"] = kwargs.get("timeout")
+            return types.SimpleNamespace(returncode=0, stdout="요약 결과", stderr="")
+
+        with mock.patch.object(telegram_bot.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(telegram_bot, "send_message") as send_message, \
+                mock.patch.object(telegram_bot, "release_lock") as release_lock, \
+                mock.patch.object(telegram_bot, "pick_python", return_value="/usr/bin/python3"), \
+                mock.patch.object(telegram_bot, "bot_log"):
+            telegram_bot.run_script_job("TOKEN", "card", 42, 7)
+        self.assertTrue(captured["cmd"][1].endswith("card_sms_check.py"))
+        self.assertEqual(captured["cmd"][2:], ["--cycle"])
+        self.assertEqual(captured["timeout"], 60)
+        release_lock.assert_not_called()
+        send_message.assert_called_once()
+        self.assertIn("요약 결과", send_message.call_args.args[2])
+
+    def test_run_script_job_locked_command_releases_lock(self):
+        with mock.patch.object(
+            telegram_bot.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+        ), \
+                mock.patch.object(telegram_bot, "send_message"), \
+                mock.patch.object(telegram_bot, "release_lock") as release_lock, \
+                mock.patch.object(telegram_bot, "pick_python", return_value="/usr/bin/python3"), \
+                mock.patch.object(telegram_bot, "bot_log"):
+            telegram_bot.run_script_job("TOKEN", "click", 42, 7)
+        release_lock.assert_called_once()
+
+    def test_exit_2_headline_uses_card_hint(self):
+        headline = telegram_bot.result_headline("card", 2, 1.0)
+        self.assertIn("전체 디스크 접근 권한", headline)
+        self.assertNotIn("setup_mac.sh", headline)
+        self.assertIn("setup_mac.sh", telegram_bot.result_headline("adpost", 2, 1.0))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@
 #    /blog       naver_blog_draft.py 실행
 #    /designhub  designhub_upload.py 실행
 #    /adpost     adpost_check.py 실행 (네이버 애드포스트 수익·노출 조회)
+#    /card       card_sms_check.py --cycle 실행 (법인카드 6142 승인·취소 문자 요약)
 #    /help       명령어 목록
 #
 #  ※ bot_token.txt · allowed_chat_id.txt 는 절대 공유하거나 GitHub 에 올리지 마세요.
@@ -64,6 +65,14 @@ SCRIPTS = {
     "blog": {"script": "naver_blog_draft.py", "label": "/blog"},
     "designhub": {"script": "designhub_upload.py", "label": "/designhub"},
     "adpost": {"script": "adpost_check.py", "label": "/adpost", "photo": "adpost-latest.png"},
+    "card": {
+        "script": "card_sms_check.py",
+        "label": "/card",
+        "args": ["--cycle"],
+        "timeout": 60,
+        "lock": False,
+        "hint_2": "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 → 터미널(Terminal)을 켜 주세요.",
+    },
 }
 
 HELP_TEXT = (
@@ -74,6 +83,7 @@ HELP_TEXT = (
     "/blog — 네이버 블로그 임시저장 (naver_blog_draft.py)\n"
     "/designhub — 디자인허브 '제출 예정' 업로드 (designhub_upload.py)\n"
     "/adpost — 네이버 애드포스트 수익·노출 조회 (adpost_check.py)\n"
+    "/card — 법인카드(MY COMPANY 6142) 문자 승인·취소 요약 · 이번 주기 16일~15일 (card_sms_check.py)\n"
     "/help — 이 명령어 목록 보기\n"
     "\n"
     "· 실행 명령을 보내면 \"실행 중이에요...\" 답장 뒤 결과를 보내 드려요.\n"
@@ -481,9 +491,15 @@ def pick_python() -> str:
     return sys.executable
 
 
+def script_timeout(key: str) -> int:
+    """명령별 실행 제한 시간(초). 기본은 RUN_TIMEOUT."""
+    return int(SCRIPTS.get(key, {}).get("timeout", RUN_TIMEOUT))
+
+
 def result_headline(key: str, exit_code: int, elapsed: float) -> str:
     label = SCRIPTS[key]["label"]
     secs = f"{elapsed:.0f}초"
+    timeout = script_timeout(key)
     if exit_code == 0:
         return f"✅ {label} 완료 ({secs})"
     if exit_code == 3:
@@ -492,14 +508,15 @@ def result_headline(key: str, exit_code: int, elapsed: float) -> str:
             "→ 맥북에서 python3 login_once.py 를 다시 실행해 주세요."
         )
     if exit_code == 2:
+        hint = SCRIPTS[key].get("hint_2") or "맥북에서 bash setup_mac.sh 를 실행해 주세요."
         return (
             f"⚠️ {label} 세팅 필요 (exit 2, {secs})\n"
-            "→ 맥북에서 bash setup_mac.sh 를 실행해 주세요."
+            f"→ {hint}"
         )
     if exit_code == 130:
         return f"⏹️ {label} 중지됨 (exit 130, {secs})"
     if exit_code == -1:
-        return f"⏰ {label} 시간 초과 ({RUN_TIMEOUT}초) — 강제로 멈췄어요."
+        return f"⏰ {label} 시간 초과 ({timeout}초) — 강제로 멈췄어요."
     return f"❌ {label} 실패 (exit {exit_code}, {secs})"
 
 
@@ -519,6 +536,9 @@ def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> 
     photo_name = info.get("photo")
     photo_path = (LOG_DIR / photo_name) if photo_name else None
     photo_before = _file_mtime(photo_path)
+    timeout = script_timeout(key)
+    uses_lock = bool(info.get("lock", True))
+    extra_args = list(info.get("args") or [])
     started = time.time()
     try:
         if not script_path.exists():
@@ -533,13 +553,13 @@ def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> 
         output = ""
         try:
             proc = subprocess.run(
-                [python, str(script_path)],
+                [python, str(script_path), *extra_args],
                 cwd=str(HERE),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=RUN_TIMEOUT,
+                timeout=timeout,
                 env=env,
             )
             exit_code = proc.returncode
@@ -553,7 +573,7 @@ def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> 
             if isinstance(partial, bytes):
                 partial = partial.decode("utf-8", "replace")
             partial = partial.strip()
-            output = (partial + f"\n⏰ {RUN_TIMEOUT}초 안에 끝나지 않아 멈췄어요.").strip()
+            output = (partial + f"\n⏰ {timeout}초 안에 끝나지 않아 멈췄어요.").strip()
         elapsed = time.time() - started
         bot_log(f"[{label}] 종료 · exit={exit_code} · {elapsed:.0f}초")
         headline = result_headline(key, exit_code, elapsed)
@@ -572,12 +592,14 @@ def run_script_job(token: str, key: str, chat_id: int, reply_to: int | None) -> 
                 reply_to=reply_to,
             )
     finally:
-        release_lock()
+        if uses_lock:
+            release_lock()
 
 
 def start_job(token: str, key: str, chat_id: int, reply_to: int | None) -> None:
     label = SCRIPTS[key]["label"]
-    if not acquire_lock(key):
+    uses_lock = bool(SCRIPTS[key].get("lock", True))
+    if uses_lock and not acquire_lock(key):
         busy = lock_summary() or "다른 작업 실행 중"
         send_message(token, chat_id, f"⏳ 이미 {busy}이에요. 끝난 뒤에 다시 보내 주세요.", reply_to=reply_to)
         return
