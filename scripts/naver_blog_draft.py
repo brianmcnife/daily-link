@@ -655,7 +655,21 @@ def upload_images(roots, frame, page, image_paths: list[pathlib.Path], log) -> b
 
     end = time.time() + 90
     uploaded = False
+    layout_clicked = False
     while time.time() < end:
+        # 사진 2장 이상 첨부 시 뜨는 '사진 첨부 방식' 모달에서 '개별사진' 자동 선택
+        if not layout_clicked and len(image_paths) >= 2:
+            for root in roots:
+                try:
+                    opt = root.get_by_text(re.compile(r"^\s*개별\s*사진\s*$")).first
+                    if opt.count() > 0 and opt.is_visible():
+                        opt.click(timeout=3000)
+                        layout_clicked = True
+                        log("[이미지] '사진 첨부 방식' → '개별사진' 선택")
+                        page.wait_for_timeout(800)
+                        break
+                except Exception:
+                    pass
         text = frame_text(frame)
         busy = bool(re.search(r"전송\s*중|업로드\s*준비\s*중|업로드\s*중", text))
         failed = bool(re.search(r"업로드\s*실패|지원하지\s*않|오류가\s*발생", text))
