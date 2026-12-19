@@ -166,9 +166,59 @@ def normalize_images(raw_images, draft_url: str) -> list[dict]:
 # ------------------------------------------------------------
 # 브라우저 옵션 · 공통 헬퍼
 # ------------------------------------------------------------
-def _browser_kwargs() -> dict:
+STEALTH_ARGS = ["--disable-blink-features=AutomationControlled"]
+CHROME_APP = pathlib.Path("/Applications/Google Chrome.app")
+
+
+def _chrome_installed() -> bool:
+    """맥에 구글 크롬이 깔려 있는지."""
+    try:
+        return sys.platform == "darwin" and CHROME_APP.exists()
+    except OSError:
+        return False
+
+
+def _browser_kwargs(extra_args: list[str] | None = None) -> dict:
+    """브라우저 실행 옵션.
+
+    · HOME_AUTO_CHANNEL 이 있으면 그 채널을 씁니다.
+    · 없으면 맥에 깔린 구글 크롬(channel="chrome"), 크롬이 없으면 번들 크로미움.
+    · 자동화 티는 --enable-automation 제거 + blink 기능 끄기로 지웁니다.
+    """
+    kwargs: dict = {
+        "ignore_default_args": ["--enable-automation"],
+        "args": list(extra_args or []) + list(STEALTH_ARGS),
+    }
     channel = os.environ.get("HOME_AUTO_CHANNEL", "").strip()
-    return {"channel": channel} if channel else {}
+    if not channel and _chrome_installed():
+        channel = "chrome"
+    if channel:
+        kwargs["channel"] = channel
+    return kwargs
+
+
+def launch_context(p, *, headless: bool, args: list[str] | None = None, **extra):
+    """launch_persistent_context 실행. 크롬 채널이 안 열리면 번들 크로미움으로 한 번 더 시도합니다."""
+    options = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": headless,
+        "viewport": None,
+        "locale": "ko-KR",
+        "timezone_id": "Asia/Seoul",
+        **_browser_kwargs(args),
+    }
+    options.update(extra)
+    channel = options.pop("channel", "")
+    if channel:
+        try:
+            return p.chromium.launch_persistent_context(channel=channel, **options)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[브라우저] '{channel}' 채널을 열지 못했어요({exc.__class__.__name__}) "
+                "→ 번들 크로미움으로 다시 시도합니다.",
+                file=sys.stderr,
+            )
+    return p.chromium.launch_persistent_context(**options)
 
 
 def naver_login_expired(page) -> bool:
@@ -634,15 +684,11 @@ def main() -> int:
     tags_added = 0
     try:
         with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
+            context = launch_context(
+                p,
                 headless=args.headless,
-                viewport=None,
                 args=["--start-maximized"] if not args.headless else [],
-                locale="ko-KR",
-                timezone_id="Asia/Seoul",
                 accept_downloads=True,
-                **_browser_kwargs(),
             )
             context.set_default_timeout(20_000)
             page = context.pages[0] if context.pages else context.new_page()

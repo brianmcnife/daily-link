@@ -36,7 +36,33 @@ PROFILE_DIR = pathlib.Path.home() / ".home_auto_profile"
 
 URL_RE = re.compile(r"https?://[^\s)\]\"'<>]+")
 MARKDOWN_LINK_RE = re.compile(r"\]\((https?://[^)\s]+)\)")
-LOGIN_HINTS = ("nidlogin", "nid.naver.com/nidlogin", "nid.naver.com/nidlogin.login")
+
+# 자동화 티(자동화 배너·navigator.webdriver) 제거용
+STEALTH_ARGS = ["--disable-blink-features=AutomationControlled"]
+CHROME_APP = pathlib.Path("/Applications/Google Chrome.app")
+
+# 로그인 화면으로 빠졌다는 신호.
+#   nid.naver.com 계열 + 포인트/페이가 쓰는 로그인 브리지(point.pay.naver.com/bridge/login 등)
+LOGIN_HINTS = (
+    "nidlogin",
+    "nid.naver.com",
+    "login.naver.com",
+    "bridge/login",
+    "/login",
+)
+NAVER_SESSION_COOKIES = ("NID_AUT", "NID_SES")
+
+
+def is_login_url(url: str) -> bool:
+    """주소가 네이버 로그인 화면(또는 로그인 브리지)을 가리키는지."""
+    low = (url or "").lower()
+    return any(hint in low for hint in LOGIN_HINTS)
+
+
+def is_naver_domain(domain: str) -> bool:
+    """naver.com 또는 그 하위 도메인인지 (notnaver.com 같은 건 제외)."""
+    low = str(domain or "").lstrip(".").lower()
+    return low == "naver.com" or low.endswith(".naver.com")
 
 
 def _reexec_with_venv() -> None:
@@ -139,9 +165,55 @@ def parse_urls(text: str) -> list[str]:
 # ------------------------------------------------------------
 # 실행
 # ------------------------------------------------------------
-def _browser_kwargs() -> dict:
+def _chrome_installed() -> bool:
+    """맥에 구글 크롬이 깔려 있는지."""
+    try:
+        return sys.platform == "darwin" and CHROME_APP.exists()
+    except OSError:
+        return False
+
+
+def _browser_kwargs(extra_args: list[str] | None = None) -> dict:
+    """브라우저 실행 옵션.
+
+    · HOME_AUTO_CHANNEL 이 있으면 그 채널을 씁니다.
+    · 없으면 맥에 깔린 구글 크롬(channel="chrome"), 크롬이 없으면 번들 크로미움.
+    · 자동화 티는 --enable-automation 제거 + blink 기능 끄기로 지웁니다.
+    """
+    kwargs: dict = {
+        "ignore_default_args": ["--enable-automation"],
+        "args": list(extra_args or []) + list(STEALTH_ARGS),
+    }
     channel = os.environ.get("HOME_AUTO_CHANNEL", "").strip()
-    return {"channel": channel} if channel else {}
+    if not channel and _chrome_installed():
+        channel = "chrome"
+    if channel:
+        kwargs["channel"] = channel
+    return kwargs
+
+
+def launch_context(p, *, headless: bool, args: list[str] | None = None, **extra):
+    """launch_persistent_context 실행. 크롬 채널이 안 열리면 번들 크로미움으로 한 번 더 시도합니다."""
+    options = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": headless,
+        "viewport": None,
+        "locale": "ko-KR",
+        "timezone_id": "Asia/Seoul",
+        **_browser_kwargs(args),
+    }
+    options.update(extra)
+    channel = options.pop("channel", "")
+    if channel:
+        try:
+            return p.chromium.launch_persistent_context(channel=channel, **options)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[브라우저] '{channel}' 채널을 열지 못했어요({exc.__class__.__name__}) "
+                "→ 번들 크로미움으로 다시 시도합니다.",
+                file=sys.stderr,
+            )
+    return p.chromium.launch_persistent_context(**options)
 
 
 def main() -> int:
@@ -183,16 +255,27 @@ def main() -> int:
 
     try:
         with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
+            context = launch_context(
+                p,
                 headless=args.headless,
-                viewport=None,
                 args=["--start-maximized"] if not args.headless else [],
-                locale="ko-KR",
-                timezone_id="Asia/Seoul",
-                **_browser_kwargs(),
             )
             context.set_default_timeout(20_000)
+
+            # 로그인 쿠키가 보이는지만 미리 알려 줍니다 (없으면 첫 링크에서 '로그인 만료'로 잡힘).
+            try:
+                names = {
+                    str(c.get("name") or "")
+                    for c in context.cookies()
+                    if is_naver_domain(c.get("domain"))
+                }
+                have = [n for n in NAVER_SESSION_COOKIES if n in names]
+                if have:
+                    log(f"[로그인] 네이버 세션 쿠키 확인: {'·'.join(have)}")
+                else:
+                    log("[경고] 네이버 세션 쿠키(NID_AUT·NID_SES)가 없어요. 'python3 login_once.py' 로 다시 로그인해 주세요.")
+            except Exception:  # noqa: BLE001
+                pass
 
             for idx, url in enumerate(urls, start=1):
                 label = f"[{idx}/{len(urls)}]"
@@ -200,7 +283,7 @@ def main() -> int:
                 try:
                     response = page.goto(url, wait_until="domcontentloaded", timeout=25_000)
                     status = response.status if response else "?"
-                    if any(h in (page.url or "").lower() for h in LOGIN_HINTS):
+                    if is_login_url(page.url):
                         login_expired += 1
                         log(f"{label} 로그인 만료 — {url}")
                         if login_expired >= 2:
