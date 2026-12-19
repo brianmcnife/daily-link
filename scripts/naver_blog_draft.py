@@ -599,9 +599,54 @@ def add_tags(roots, page, tags: list[str], log) -> int:
 # ------------------------------------------------------------
 # 이미지 첨부 (실패해도 본문 저장은 계속)
 # ------------------------------------------------------------
+EDITOR_IMAGE_SELECTORS = (
+    "img.se-image-resource",
+    ".se-component.se-image img",
+    ".se-component img",
+    "article img",
+)
+LAYOUT_OPTION_RE = re.compile(r"^\s*개별\s*사진\s*$")
+LAYOUT_LABEL_RE = re.compile(r"개별\s*사진")
+# '업로드 실패' 안내 문구 후보. 본문 글(body 전체)에서는 찾지 않고,
+# 아래 ERROR_UI_SELECTORS 의 팝업·토스트·알림·이미지 자리표시자(.se-state-error) 안에서만 확인합니다.
+# (본문에 '지원하지 않아' 같은 표현이 있어도 실패로 오인하지 않기 위함)
+UPLOAD_ERROR_RE = re.compile(
+    r"업로드\s*(에\s*)?실패"
+    r"|업로드하지\s*못했"
+    r"|업로드할\s*수\s*없"
+    r"|파일\s*전송\s*오류"
+    r"|전송하지\s*못했"
+    r"|전송\s*(에\s*)?실패"
+    r"|용량\s*초과"
+    r"|지원하지\s*않는\s*(파일|이미지|형식|확장자)"
+    r"|알\s*수\s*없는\s*파일"
+    r"|잘못된\s*(파일|형식)"
+    r"|(이미지|사진|파일).{0,20}오류가\s*발생"
+    r"|오류가\s*발생.{0,20}(업로드|전송|다시\s*시도)"
+)
+ERROR_UI_SELECTORS = (
+    ".se-state-error-text",
+    ".se-state-error",
+    ".se-popup",
+    ".se-modal",
+    ".se-dialog",
+    ".se-toast",
+    ".se-snackbar",
+    ".se-alert",
+    "[role='alert']",
+    "[role='alertdialog']",
+    "[role='dialog']",
+    "[aria-modal='true']",
+)
+UPLOAD_BUSY_RE = re.compile(r"전송\s*중|업로드\s*(준비\s*)?중|업로드하고\s*있|uploading", re.I)
+IMAGE_UPLOAD_TIMEOUT = 90.0
+IMAGE_UPLOAD_POLL_MS = 800
+LAYOUT_MODAL_WAIT = 5.0
+
+
 def count_editor_images(frame) -> int:
     counts = []
-    for selector in ("article img", ".se-component img, .se-image-resource"):
+    for selector in EDITOR_IMAGE_SELECTORS:
         try:
             counts.append(frame.locator(selector).count())
         except Exception:
@@ -609,11 +654,99 @@ def count_editor_images(frame) -> int:
     return max(counts) if counts else 0
 
 
-def frame_text(frame) -> str:
-    try:
-        return frame.locator("body").inner_text(timeout=3000)
-    except Exception:
-        return ""
+def upload_in_progress(frame) -> bool:
+    """에디터 안 이미지 자리표시자(.se-state-error-text)가 '전송중...'을 보이는지.
+
+    본문 글 전체(body)를 읽지 않아, 글에 '업로드 중' 같은 표현이 있어도 영향받지 않습니다.
+    """
+    for selector in (".se-state-error-text", ".se-state-error"):
+        try:
+            loc = frame.locator(selector)
+            total = min(loc.count(), 20)
+        except Exception:
+            continue
+        for i in range(total):
+            el = loc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                text = el.inner_text(timeout=1000) or ""
+            except Exception:
+                continue
+            if UPLOAD_BUSY_RE.search(text):
+                return True
+    return False
+
+
+def find_upload_error(roots) -> str:
+    """팝업·토스트·알림·이미지 자리표시자에 업로드 실패 안내가 보이면 그 문구를 반환합니다.
+
+    에디터 프레임의 body 글 전체를 검사하면 본문에 '지원하지 않아' 같은 표현이 들어 있을 때
+    업로드 실패로 잘못 판단하므로, 안내 UI 요소만 봅니다.
+    """
+    for root in roots:
+        for selector in ERROR_UI_SELECTORS:
+            try:
+                loc = root.locator(selector)
+                total = min(loc.count(), 8)
+            except Exception:
+                continue
+            for i in range(total):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    text = el.inner_text(timeout=1500) or ""
+                except Exception:
+                    continue
+                match = UPLOAD_ERROR_RE.search(text)
+                if match:
+                    return match.group(0).strip()
+    return ""
+
+
+def _layout_option_finders(root):
+    """'사진 첨부 방식' 모달에서 '개별사진' 선택지를 찾는 후보들."""
+    return (
+        lambda: root.get_by_text(LAYOUT_OPTION_RE).first,
+        lambda: root.locator(".se-image-type-label").filter(has_text=LAYOUT_LABEL_RE).first,
+    )
+
+
+def layout_modal_visible(roots) -> bool:
+    for root in roots:
+        for finder in _layout_option_finders(root):
+            try:
+                opt = finder()
+                if opt.count() > 0 and opt.is_visible():
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def click_photo_layout_option(roots) -> bool:
+    """'사진 첨부 방식' 모달의 '개별사진'을 누릅니다. 보이는 선택지를 눌렀으면 True."""
+    for root in roots:
+        for finder in _layout_option_finders(root):
+            try:
+                opt = finder()
+                if opt.count() > 0 and opt.is_visible():
+                    opt.click(timeout=3000)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def wait_layout_modal_closed(roots, page, timeout_s: float = LAYOUT_MODAL_WAIT) -> bool:
+    """'개별사진'을 누른 뒤 모달이 사라질 때까지 기다립니다."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if not layout_modal_visible(roots):
+            return True
+        page.wait_for_timeout(300)
+    return not layout_modal_visible(roots)
 
 
 def upload_images(roots, frame, page, image_paths: list[pathlib.Path], log) -> bool:
@@ -643,43 +776,66 @@ def upload_images(roots, frame, page, image_paths: list[pathlib.Path], log) -> b
         return False
 
     baseline = count_editor_images(frame)
+    target = baseline + len(image_paths)
+
+    # 1) 파일 선택창 열기. 보통은 '사진 추가' 클릭 직후 파일 선택창이 뜨고, 파일을 고른 뒤에
+    #    '사진 첨부 방식'(개별사진/콜라주/슬라이드) 모달이 뜹니다. 화면에 따라 모달이 먼저 뜨고
+    #    '개별사진'을 눌러야 파일 선택창이 열리기도 해서 그 경우도 함께 처리합니다.
+    chooser = None
+    chooser_error = None
+    layout_done = False
     try:
-        with page.expect_file_chooser(timeout=8000) as fc_info:
+        with page.expect_file_chooser(timeout=5000) as fc_info:
             button.click(timeout=5000)
         chooser = fc_info.value
+    except Exception as exc:  # noqa: BLE001
+        chooser_error = exc
+        for root in roots:
+            try:
+                opt = root.get_by_text(LAYOUT_OPTION_RE).first
+                if opt.count() > 0 and opt.is_visible():
+                    with page.expect_file_chooser(timeout=8000) as fc_info:
+                        opt.click(timeout=3000)
+                    chooser = fc_info.value
+                    layout_done = True
+                    log("[이미지] '사진 첨부 방식' → '개별사진' 선택")
+                    break
+            except Exception:
+                continue
+    if chooser is None:
+        name = chooser_error.__class__.__name__ if chooser_error is not None else "TimeoutError"
+        log(f"[이미지] 파일 선택창 첨부 실패 ({name}) → 본문만 저장 후 안내합니다.")
+        return False
+
+    try:
         chooser.set_files([str(p) for p in image_paths])
         log(f"[이미지] 파일 선택창으로 {len(image_paths)}장 첨부 시작")
     except Exception as exc:  # noqa: BLE001
         log(f"[이미지] 파일 선택창 첨부 실패 ({exc.__class__.__name__}) → 본문만 저장 후 안내합니다.")
         return False
 
-    end = time.time() + 90
+    # 2) '사진 첨부 방식' 모달이 뜨면 '개별사진' 선택 → 모달이 닫히고 에디터의
+    #    이미지(.se-image-resource) 수가 늘어날 때까지 기다립니다.
+    #    본문 글 텍스트(body 전체)는 진행/실패 판단에 쓰지 않습니다.
+    end = time.time() + IMAGE_UPLOAD_TIMEOUT
     uploaded = False
-    layout_clicked = False
     while time.time() < end:
-        # 사진 2장 이상 첨부 시 뜨는 '사진 첨부 방식' 모달에서 '개별사진' 자동 선택
-        if not layout_clicked and len(image_paths) >= 2:
-            for root in roots:
-                try:
-                    opt = root.get_by_text(re.compile(r"^\s*개별\s*사진\s*$")).first
-                    if opt.count() > 0 and opt.is_visible():
-                        opt.click(timeout=3000)
-                        layout_clicked = True
-                        log("[이미지] '사진 첨부 방식' → '개별사진' 선택")
-                        page.wait_for_timeout(800)
-                        break
-                except Exception:
-                    pass
-        text = frame_text(frame)
-        busy = bool(re.search(r"전송\s*중|업로드\s*준비\s*중|업로드\s*중", text))
-        failed = bool(re.search(r"업로드\s*실패|지원하지\s*않|오류가\s*발생", text))
-        if failed:
-            log("[이미지] 업로드 실패 안내가 보여요 → 본문만 저장 후 안내합니다.")
+        if not layout_done and len(image_paths) >= 2:
+            if click_photo_layout_option(roots):
+                layout_done = True
+                log("[이미지] '사진 첨부 방식' → '개별사진' 선택")
+                if not wait_layout_modal_closed(roots, page):
+                    layout_done = False  # 모달이 안 닫혔으면 다음 루프에서 다시 시도
+                continue
+        error = find_upload_error(roots)
+        if error:
+            log(f"[이미지] 업로드 실패 안내가 보여요 ({error[:60]}) → 본문만 저장 후 안내합니다.")
             break
-        if count_editor_images(frame) >= baseline + len(image_paths) and not busy:
+        busy = upload_in_progress(frame)
+        if count_editor_images(frame) >= target and not busy:
             uploaded = True
             break
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(IMAGE_UPLOAD_POLL_MS)
 
     # 사진 라이브러리 팝업이 떠 있으면 Esc 로 닫기
     try:

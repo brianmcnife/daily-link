@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import smtplib
 import sqlite3
 import stat
@@ -1505,6 +1506,384 @@ class TelegramCardCommandTest(unittest.TestCase):
         self.assertIn("전체 디스크 접근 권한", headline)
         self.assertNotIn("setup_mac.sh", headline)
         self.assertIn("setup_mac.sh", telegram_bot.result_headline("adpost", 2, 1.0))
+
+
+# ------------------------------------------------------------
+# 네이버 블로그 upload_images (오탐 방지 · 개별사진 모달 · 이미지 수 증가 대기)
+# ------------------------------------------------------------
+class _FakeEl:
+    def __init__(self, text="", visible=True, on_click=None):
+        self.text = text
+        self.visible = visible
+        self.on_click = on_click
+        self.clicks = 0
+
+    def is_visible(self):
+        return self.visible
+
+    def inner_text(self, timeout=None):
+        return self.text
+
+    def click(self, timeout=None):
+        self.clicks += 1
+        if self.on_click is not None:
+            self.on_click(self)
+
+
+class _FakeLoc:
+    """Playwright Locator 흠내."""
+
+    def __init__(self, els=()):
+        self._els = list(els)
+
+    @property
+    def first(self):
+        return _FakeLoc(self._els[:1])
+
+    def filter(self, has_text=None):
+        if has_text is None:
+            return self
+        rx = has_text if hasattr(has_text, "search") else re.compile(has_text)
+        return _FakeLoc([el for el in self._els if rx.search(el.text)])
+
+    def count(self):
+        return len(self._els)
+
+    def nth(self, i):
+        return _FakeLoc([self._els[i]])
+
+    def is_visible(self):
+        return bool(self._els) and self._els[0].is_visible()
+
+    def inner_text(self, timeout=None):
+        if not self._els:
+            return ""
+        return self._els[0].inner_text(timeout=timeout)
+
+    def click(self, timeout=None):
+        if not self._els:
+            raise RuntimeError("click on empty locator")
+        self._els[0].click(timeout=timeout)
+
+
+def _resolve(value):
+    return value() if callable(value) else value
+
+
+class _FakeRoot:
+    """page 또는 frame 자리. selectors/texts/roles 는 callable 로도 줄 수 있다."""
+
+    def __init__(self, selectors=None, texts=None, roles=None):
+        self.selectors = selectors or {}
+        self.texts = texts or []
+        self.roles = roles or {}
+        self.queried = []
+
+    def locator(self, selector):
+        self.queried.append(("selector", selector))
+        return _FakeLoc(_resolve(self.selectors.get(selector, [])))
+
+    def get_by_text(self, pattern):
+        self.queried.append(("text", pattern))
+        rx = pattern if hasattr(pattern, "search") else re.compile(pattern)
+        return _FakeLoc([el for el in _resolve(self.texts) if rx.search(el.text)])
+
+    def get_by_role(self, role, name=None):
+        rx = name if hasattr(name, "search") else re.compile(name or "")
+        els = _resolve(self.roles.get(role, []))
+        return _FakeLoc([el for el in els if rx.search(el.text)])
+
+
+class _FakeChooser:
+    def __init__(self, on_set_files=None):
+        self.files = None
+        self.on_set_files = on_set_files
+
+    def set_files(self, files):
+        self.files = list(files)
+        if self.on_set_files is not None:
+            self.on_set_files()
+
+
+class _FakeExpectFileChooser:
+    def __init__(self, world, timeout=None):
+        self.world = world
+        self.timeout = timeout
+        self.value = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            return False
+        if not self.world.chooser_pending:
+            raise TimeoutError("file chooser did not open")
+        self.world.chooser_pending = False
+        chooser = _FakeChooser(self.world.on_files_set)
+        self.world.chooser = chooser
+        self.value = chooser
+        return False
+
+
+class _FakeKeyboard:
+    def __init__(self, world):
+        self.world = world
+        self.keys = []
+
+    def press(self, key):
+        self.keys.append(key)
+        self.world.events.append(f"key:{key}")
+
+
+class _FakePage(_FakeRoot):
+    def __init__(self, world, **kwargs):
+        super().__init__(**kwargs)
+        self.world = world
+        self.keyboard = _FakeKeyboard(world)
+        self.waits = []
+
+    def expect_file_chooser(self, timeout=None):
+        return _FakeExpectFileChooser(self.world, timeout=timeout)
+
+    def wait_for_timeout(self, ms):
+        self.waits.append(ms)
+        self.world.advance(ms)
+
+
+class _UploadWorld:
+    """upload_images 가 보는 페이지/프레임 상태와 시간을 흠내 내는 작은 세계."""
+
+    def __init__(self, body_text="", start_images=0, mode="after_chooser",
+                 polls_until_images=4, busy_polls=0, error_text="", total_images=2):
+        self.clock = 1000.0
+        self.body_text = body_text
+        self.images = start_images
+        self.target_images = start_images + total_images
+        self.mode = mode  # 'after_chooser' | 'before_chooser'
+        self.polls_until_images = polls_until_images
+        self.busy_left = busy_polls
+        self.error_visible = False
+        self.error_text = error_text
+        self.chooser_pending = False
+        self.chooser = None
+        self.on_files_set = None
+        self.upload_started = False
+        self.layout_done = False
+        self.layout_clicks = 0
+        self.layout_clicks_after_chooser = 0
+        self.poll_ticks = 0
+        self.events = []
+        self.modal_el = None
+        self.frame = None
+        self.page = None
+
+    def advance(self, ms):
+        self.clock += ms / 1000.0
+        if not self.upload_started:
+            return
+        if ms == naver_blog_draft.IMAGE_UPLOAD_POLL_MS:
+            self.poll_ticks += 1
+            if self.busy_left > 0:
+                self.busy_left -= 1
+            if self.poll_ticks >= self.polls_until_images:
+                self.images = self.target_images
+
+
+class NaverBlogUploadImagesTest(unittest.TestCase):
+    def _env(self, world):
+        def on_button_click(_el):
+            world.events.append("button_click")
+            if world.mode == "after_chooser":
+                world.chooser_pending = True
+            else:
+                world.modal_el.visible = True
+
+        button_el = _FakeEl("사진 추가", on_click=on_button_click)
+
+        def on_individual_click(_el):
+            world.layout_clicks += 1
+            world.events.append("individual_click")
+            if world.upload_started:
+                world.layout_clicks_after_chooser += 1
+            world.modal_el.visible = False
+            world.layout_done = True
+            if world.mode == "before_chooser":
+                world.chooser_pending = True
+
+        world.modal_el = _FakeEl("개별 사진", visible=False, on_click=on_individual_click)
+
+        def on_files_set():
+            world.events.append("files_set")
+            world.upload_started = True
+            if world.mode == "after_chooser":
+                world.modal_el.visible = True  # 파일 선택 뒤 '사진 첨부 방식' 모달
+            if world.error_text:
+                world.error_visible = True
+
+        world.on_files_set = on_files_set
+
+        def imgs():
+            return [_FakeEl()] * world.images
+
+        def state_error_els():
+            if world.busy_left > 0:
+                return [_FakeEl("전송중...")]
+            return []
+
+        frame = _FakeRoot(
+            selectors={
+                "body": lambda: [_FakeEl(world.body_text)],
+                "img.se-image-resource": imgs,
+                ".se-component.se-image img": imgs,
+                ".se-component img": imgs,
+                "article img": imgs,
+                ".se-state-error-text": state_error_els,
+                ".se-state-error": state_error_els,
+            },
+            texts=lambda: [world.modal_el],
+            roles={"button": [button_el], "link": []},
+        )
+        page = _FakePage(
+            world,
+            selectors={
+                "body": lambda: [_FakeEl(world.body_text)],
+                ".se-popup": lambda: (
+                    [_FakeEl(world.error_text)] if world.error_visible and world.error_text else []
+                ),
+            },
+        )
+        world.frame = frame
+        world.page = page
+
+    def _run_upload(self, world, paths=("a.png", "b.png")):
+        logs = []
+        with mock.patch.object(naver_blog_draft.time, "time", new=lambda: world.clock):
+            ok = naver_blog_draft.upload_images(
+                [world.frame, world.page],
+                world.frame,
+                world.page,
+                [pathlib.Path(p) for p in paths],
+                logs.append,
+            )
+        return ok, logs
+
+    def test_article_body_with_failure_words_does_not_trigger_upload_failure(self):
+        body = (
+            "Homebrew가 인텔 맥을 지원하지 않아 막혔던 부분도 내장 파이썬으로 해결했어요. "
+            "업로드 실패 안내가 뜨면 오류가 발생한 것이지요. 지원하지 않는 파일 형식도 안 됩니다."
+        )
+        world = _UploadWorld(body_text=body, mode="after_chooser", polls_until_images=4,
+                             busy_polls=1, total_images=2)
+        self._env(world)
+        ok, logs = self._run_upload(world)
+        self.assertTrue(ok)
+        self.assertIn("[이미지] 2장 첨부 확인", logs)
+        self.assertFalse(any("업로드 실패 안내" in m for m in logs))
+        self.assertFalse(any("첨부 완료를 확인하지 못했습니다" in m for m in logs))
+        # 본문 글(body)을 진행/실패 판단에 읽지 않았는지
+        self.assertNotIn(("selector", "body"), world.frame.queried)
+        self.assertNotIn(("selector", "body"), world.page.queried)
+        # 한 번의 대기로 끝나지 않고 이미지 수가 늘어날 때까지 여러 번 폴링했는지
+        poll_waits = [ms for ms in world.page.waits if ms == naver_blog_draft.IMAGE_UPLOAD_POLL_MS]
+        self.assertGreaterEqual(len(poll_waits), 4)
+        self.assertGreaterEqual(world.clock - 1000.0, 3.2)
+
+    def test_layout_modal_after_file_chooser_is_clicked_and_waits_for_image_count(self):
+        world = _UploadWorld(mode="after_chooser", polls_until_images=5, busy_polls=2,
+                             total_images=2)
+        self._env(world)
+        ok, logs = self._run_upload(world)
+        self.assertTrue(ok)
+        self.assertEqual(world.layout_clicks, 1)
+        self.assertEqual(world.layout_clicks_after_chooser, 1)
+        ev = world.events
+        self.assertLess(ev.index("files_set"), ev.index("individual_click"))
+        self.assertIn("[이미지] '사진 첨부 방식' → '개별사진' 선택", logs)
+        self.assertIn("[이미지] 2장 첨부 확인", logs)
+        # 개별사진 클릭 뒤로도 이미지 수가 늘 때까지 5번(0.8초 × 5 = 4초 이상) 폴링했는지
+        self.assertGreaterEqual(world.poll_ticks, 5)
+        self.assertEqual(world.images, 2)
+
+    def test_layout_modal_before_file_chooser_is_handled(self):
+        world = _UploadWorld(mode="before_chooser", polls_until_images=3, total_images=2)
+        self._env(world)
+        ok, logs = self._run_upload(world)
+        self.assertTrue(ok)
+        self.assertEqual(world.layout_clicks, 1)
+        ev = world.events
+        self.assertLess(ev.index("button_click"), ev.index("individual_click"))
+        self.assertLess(ev.index("individual_click"), ev.index("files_set"))
+        self.assertIn("[이미지] 2장 첨부 확인", logs)
+
+    def test_real_upload_error_popup_is_detected(self):
+        world = _UploadWorld(
+            mode="after_chooser", polls_until_images=999, total_images=2,
+            error_text="파일 전송 오류\n총 1개의 파일을 전송하지 못했습니다.",
+        )
+        self._env(world)
+        ok, logs = self._run_upload(world)
+        self.assertFalse(ok)
+        self.assertTrue(any("업로드 실패 안내가 보여요 (파일 전송 오류" in m for m in logs))
+        self.assertTrue(any("첨부 완료를 확인하지 못했습니다" in m for m in logs))
+        # 타임아웃까지 기다리지 않고 바로 멈췄는지
+        self.assertLess(world.clock - 1000.0, 5.0)
+
+    def test_upload_timeout_returns_false_without_hanging(self):
+        world = _UploadWorld(mode="after_chooser", polls_until_images=999, total_images=2)
+        self._env(world)
+        ok, logs = self._run_upload(world)
+        self.assertFalse(ok)
+        self.assertTrue(any("첨부 완료를 확인하지 못했습니다" in m for m in logs))
+        self.assertGreaterEqual(world.clock - 1000.0, naver_blog_draft.IMAGE_UPLOAD_TIMEOUT)
+
+    def test_find_upload_error_ignores_article_text_but_detects_popups(self):
+        article = "Homebrew가 인텔 맥을 지원하지 않아 막혔어요. 업로드 실패, 오류가 발생..."
+        frame = _FakeRoot(selectors={"body": lambda: [_FakeEl(article)]})
+        page = _FakeRoot(selectors={"body": lambda: [_FakeEl(article)]})
+        self.assertEqual(naver_blog_draft.find_upload_error([frame, page]), "")
+
+        # 숨겨진 팝업은 무시
+        hidden = _FakeRoot(selectors={
+            ".se-popup": lambda: [_FakeEl("이미지 업로드에 실패했습니다", visible=False)]
+        })
+        self.assertEqual(naver_blog_draft.find_upload_error([hidden]), "")
+
+        # 보이는 팝업의 업로드 오류 문구는 잡아냄
+        popup = _FakeRoot(selectors={
+            ".se-popup": lambda: [_FakeEl("이미지 업로드에 실패했습니다. 다시 시도해 주세요.")]
+        })
+        self.assertIn("업로드에 실패", naver_blog_draft.find_upload_error([popup]))
+
+        # 이미지 자리표시자(.se-state-error-text)의 업로드 실패 문구도 잡아냄
+        state_err = _FakeRoot(selectors={
+            ".se-state-error-text": lambda: [_FakeEl("업로드 실패")]
+        })
+        self.assertIn("업로드 실패", naver_blog_draft.find_upload_error([state_err]))
+
+        # '전송중...' 은 실패가 아님
+        busy = _FakeRoot(selectors={
+            ".se-state-error-text": lambda: [_FakeEl("전송중...")]
+        })
+        self.assertEqual(naver_blog_draft.find_upload_error([busy]), "")
+
+    def test_upload_error_regex_does_not_match_article_sentence(self):
+        sentence = "Homebrew가 인텔 맥을 지원하지 않아 막혔던 부분도 내장 파이썬과 가상환경만으로 충분히"
+        self.assertIsNone(naver_blog_draft.UPLOAD_ERROR_RE.search(sentence))
+        self.assertIsNotNone(naver_blog_draft.UPLOAD_ERROR_RE.search("파일 전송 오류"))
+        self.assertIsNotNone(naver_blog_draft.UPLOAD_ERROR_RE.search("이미지 업로드에 실패했습니다"))
+        self.assertIsNotNone(naver_blog_draft.UPLOAD_ERROR_RE.search("용량 초과"))
+
+    def test_count_editor_images_uses_se_image_resource_and_upload_in_progress(self):
+        frame = _FakeRoot(selectors={
+            "img.se-image-resource": lambda: [_FakeEl(), _FakeEl()],
+            ".se-component img": lambda: [_FakeEl(), _FakeEl(), _FakeEl()],
+            ".se-state-error-text": lambda: [_FakeEl("전송중...")],
+        })
+        self.assertEqual(naver_blog_draft.count_editor_images(frame), 3)
+        self.assertTrue(naver_blog_draft.upload_in_progress(frame))
+        frame.selectors[".se-state-error-text"] = lambda: [_FakeEl("전송중...", visible=False)]
+        self.assertFalse(naver_blog_draft.upload_in_progress(frame))
 
 
 if __name__ == "__main__":
