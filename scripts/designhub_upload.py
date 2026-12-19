@@ -38,6 +38,9 @@ import urllib.request
 HERE = pathlib.Path(__file__).resolve().parent
 VENV_PY = pathlib.Path.home() / ".home_auto_venv" / "bin" / "python3"
 PROFILE_DIR = pathlib.Path.home() / ".home_auto_profile"
+COOKIES_BACKUP = pathlib.Path.home() / ".home_auto_cookies.json"
+COOKIE_BACKUP_DAYS = 30
+_COOKIE_SAMESITE = {"strict": "Strict", "lax": "Lax", "none": "None"}
 CACHE_DIR = HERE / "downloads_cache"
 
 RAW_BASE = "https://raw.githubusercontent.com/brianmcnife/daily-link/main/"
@@ -201,8 +204,143 @@ def _browser_kwargs(extra_args: list[str] | None = None) -> dict:
     return kwargs
 
 
+# ------------------------------------------------------------
+# 쿠키 백업 · 자동 복원
+# ------------------------------------------------------------
+def _cookie_expires(cookie: dict) -> float:
+    try:
+        return float(cookie.get("expires", -1))
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def save_cookies_backup(context=None, cookies=None, path=None) -> int:
+    """브라우저 쿠키를 ~/.home_auto_cookies.json 에 백업합니다.
+
+    expires 가 없거나 None, 0 이하인 세션 쿠키는 지금부터 30일 뒤 만료로 고정해
+    브라우저를 다시 열어도 남아 있게 합니다. 파일 권한은 0o600.
+    """
+    target = pathlib.Path(path) if path is not None else COOKIES_BACKUP
+    if cookies is None:
+        try:
+            cookies = context.cookies()
+        except Exception:  # noqa: BLE001
+            cookies = []
+    if not cookies:
+        return 0
+    now = int(time.time())
+    saved: list[dict] = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        item = dict(cookie)
+        expires = _cookie_expires(cookie)
+        item["expires"] = now + COOKIE_BACKUP_DAYS * 86400 if expires <= 0 else int(expires)
+        saved.append(item)
+    if not saved:
+        return 0
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(json.dumps(saved, ensure_ascii=False))
+            try:
+                os.chmod(str(tmp), 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, target)
+            try:
+                os.chmod(str(target), 0o600)
+            except OSError:
+                pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        return 0
+    return len(saved)
+
+
+def restore_cookies_backup(context, path=None) -> int:
+    """~/.home_auto_cookies.json 의 쿠키 중 지금 컨텍스트에 없는 것을 복원합니다.
+
+    만료된 쿠키는 건너뛰고 Playwright add_cookies 형식으로만 넘깁니다.
+    반환: 복원한 쿠키 개수
+    """
+    target = pathlib.Path(path) if path is not None else COOKIES_BACKUP
+    try:
+        if not target.exists():
+            return 0
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return 0
+    if not isinstance(raw, list):
+        return 0
+    try:
+        current = context.cookies()
+    except Exception:  # noqa: BLE001
+        current = []
+    have = {
+        (str(c.get("name") or ""), str(c.get("domain") or ""), str(c.get("path") or "/"))
+        for c in (current or [])
+        if isinstance(c, dict)
+    }
+    now = time.time()
+    to_add: list[dict] = []
+    for cookie in raw:
+        if not isinstance(cookie, dict):
+            continue
+        name = str(cookie.get("name") or "")
+        domain = str(cookie.get("domain") or "")
+        value = cookie.get("value")
+        if not name or not domain or value is None:
+            continue
+        cookie_path = str(cookie.get("path") or "/")
+        if (name, domain, cookie_path) in have:
+            continue
+        expires = _cookie_expires(cookie)
+        if expires > 0 and expires < now:
+            continue
+        item = {
+            "name": name,
+            "value": str(value),
+            "domain": domain,
+            "path": cookie_path,
+        }
+        if expires > 0:
+            item["expires"] = expires
+        if "httpOnly" in cookie:
+            item["httpOnly"] = bool(cookie.get("httpOnly"))
+        if "secure" in cookie:
+            item["secure"] = bool(cookie.get("secure"))
+        same_site = _COOKIE_SAMESITE.get(str(cookie.get("sameSite") or "").lower())
+        if same_site:
+            item["sameSite"] = same_site
+        to_add.append(item)
+    if not to_add:
+        return 0
+    try:
+        context.add_cookies(to_add)
+        return len(to_add)
+    except Exception:  # noqa: BLE001
+        added = 0
+        for item in to_add:
+            try:
+                context.add_cookies([item])
+                added += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return added
+
+
 def launch_context(p, *, headless: bool, args: list[str] | None = None, **extra):
-    """launch_persistent_context 실행. 크롬 채널이 안 열리면 번들 크로미움으로 한 번 더 시도합니다."""
+    """launch_persistent_context 실행. 크롬 채널이 안 열리면 번들 크로미움으로 한 번 더 시도합니다.
+    실행 직후에는 쿠키 백업에서 빠진 쿠키를 자동 복원합니다."""
     options = {
         "user_data_dir": str(PROFILE_DIR),
         "headless": headless,
@@ -215,14 +353,19 @@ def launch_context(p, *, headless: bool, args: list[str] | None = None, **extra)
     channel = options.pop("channel", "")
     if channel:
         try:
-            return p.chromium.launch_persistent_context(channel=channel, **options)
+            context = p.chromium.launch_persistent_context(channel=channel, **options)
         except Exception as exc:  # noqa: BLE001
             print(
                 f"[브라우저] '{channel}' 채널을 열지 못했어요({exc.__class__.__name__}) "
                 "→ 번들 크로미움으로 다시 시도합니다.",
                 file=sys.stderr,
             )
-    return p.chromium.launch_persistent_context(**options)
+        else:
+            restore_cookies_backup(context)
+            return context
+    context = p.chromium.launch_persistent_context(**options)
+    restore_cookies_backup(context)
+    return context
 
 
 def _visible_role(root, role: str, pattern: str):
@@ -655,6 +798,13 @@ def main() -> int:
                     failed.append(name)
             # 이미 있던 파일은 확인 결과와 무관하게 건너뜀 목록 유지 (확인되면 present=True)
             log("[확인] " + ", ".join(f"{n}={'있음' if present.get(n) else '없음'}" for n in verify_names))
+
+            try:
+                backed = save_cookies_backup(context)
+                if backed:
+                    log(f"[쿠키 백업] ~/.home_auto_cookies.json 에 {backed}개 저장됨")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[쿠키 백업] 저장 실패 ({exc.__class__.__name__})")
 
             try:
                 context.close()

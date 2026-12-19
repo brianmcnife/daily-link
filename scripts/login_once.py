@@ -12,6 +12,8 @@
 #     폴더에 저장하고 창을 닫습니다. (창을 먼저 닫아도 그대로 저장됩니다)
 #   - 네이버는 화면 주소뿐 아니라 실제 세션 쿠키(NID_AUT·NID_SES)로 확인해서,
 #     탭이 이동 중이거나 창을 먼저 닫았어도 로그인이 저장됐는지 정확히 알려 줍니다.
+#   - 로그인 직후 쿠키를 ~/.home_auto_cookies.json 에도 백업해 둡니다(세션 쿠키는 30일 만료로 고정).
+#     다른 스크립트들은 launch_context 직후 이 백업에서 빠진 쿠키를 자동 복원합니다.
 #   - 그 뒤로는 naver_click.py 가 이 세션을 그대로 씁니다 (재로그인 불필요).
 #
 #  실행
@@ -21,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import sys
@@ -28,6 +31,8 @@ import time
 
 VENV_PY = pathlib.Path.home() / ".home_auto_venv" / "bin" / "python3"
 PROFILE_DIR = pathlib.Path.home() / ".home_auto_profile"
+COOKIES_BACKUP = pathlib.Path.home() / ".home_auto_cookies.json"
+COOKIE_BACKUP_DAYS = 30
 CHROME_APP = pathlib.Path("/Applications/Google Chrome.app")
 
 # 자동화 티(주소창의 '자동화된 테스트 소프트웨어에서 제어하는 중' 배너,
@@ -157,6 +162,68 @@ def _cookie_rows(context) -> list[dict]:
         return context.cookies()
     except Exception:  # noqa: BLE001
         return []
+
+
+# ------------------------------------------------------------
+# 쿠키 백업 (세션 쿠키 포함 → 만료 30일로 고정해 저장)
+# ------------------------------------------------------------
+def _cookie_expires(cookie: dict) -> float:
+    try:
+        return float(cookie.get("expires", -1))
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def save_cookies_backup(context=None, cookies=None, path=None) -> int:
+    """브라우저 쿠키를 ~/.home_auto_cookies.json 에 백업합니다.
+
+    · expires 가 없거나 None, 0 이하인 세션 쿠키는 지금부터 30일 뒤 만료로 고정해
+      브라우저를 다시 열어도 남아 있게 합니다.
+    · 파일은 0o600 권한으로, 임시 파일에 쓴 뒤 한 번에 바꿔 씁니다.
+    반환: 저장한 쿠키 개수
+    """
+    target = pathlib.Path(path) if path is not None else COOKIES_BACKUP
+    if cookies is None:
+        cookies = _cookie_rows(context)
+    if not cookies:
+        return 0
+    now = int(time.time())
+    saved: list[dict] = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        item = dict(cookie)
+        expires = _cookie_expires(cookie)
+        item["expires"] = now + COOKIE_BACKUP_DAYS * 86400 if expires <= 0 else int(expires)
+        saved.append(item)
+    if not saved:
+        return 0
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(json.dumps(saved, ensure_ascii=False))
+            try:
+                os.chmod(str(tmp), 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, target)
+            try:
+                os.chmod(str(target), 0o600)
+            except OSError:
+                pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except OSError as exc:
+        print(f"[쿠키 백업] 파일을 쓰지 못했어요 ({exc.__class__.__name__}): {exc}", file=sys.stderr)
+        return 0
+    return len(saved)
 
 
 def _is_naver_domain(domain: str) -> bool:
@@ -335,11 +402,28 @@ def main(argv: list[str] | None = None) -> int:
 
         cookies = _cookie_rows(context)
         window_closed = outcome == "closed" or not _context_alive(context)
+        backed_up = 0
+        if not window_closed and cookies:
+            try:
+                backed_up = save_cookies_backup(context, cookies=cookies)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[쿠키 백업] 저장 실패 ({exc.__class__.__name__}): {exc}")
         if window_closed and not cookies:
             try:
                 cookies = saved_profile_cookies(p)
             except Exception:  # noqa: BLE001
                 cookies = []
+            if cookies:
+                try:
+                    backed_up = save_cookies_backup(cookies=cookies)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[쿠키 백업] 저장 실패 ({exc.__class__.__name__}): {exc}")
+        if cookies and not backed_up:
+            # 창이 닫혀 라이브 컨텍스트에서 못 읽었거나, 위 저장이 실패한 경우
+            try:
+                backed_up = save_cookies_backup(cookies=cookies)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[쿠키 백업] 저장 실패 ({exc.__class__.__name__}): {exc}")
         naver_cookies = naver_session_cookies(cookies)
 
         print("")
@@ -356,6 +440,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  ?  {name}: {detail}")
             else:
                 print(f"  ⚠️  {name}: {detail}")
+
+        if backed_up:
+            has_aut = any(
+                str(c.get("name") or "") == "NID_AUT"
+                and _is_naver_domain(c.get("domain"))
+                and str(c.get("value") or "")
+                for c in cookies
+                if isinstance(c, dict)
+            )
+            print(
+                f"[쿠키 백업] ~/.home_auto_cookies.json 에 {backed_up}개 저장됨 "
+                f"(네이버 NID_AUT {'포함' if has_aut else '미포함'})"
+            )
+        else:
+            print("[쿠키 백업] 저장할 쿠키가 없어 건너뜀")
 
         try:
             context.close()

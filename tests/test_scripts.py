@@ -9,9 +9,13 @@ playwright 가 설치되지 않은 환경에서도 돌도록, import 전에 가�
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import pathlib
+import stat
 import sys
+import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -279,6 +283,256 @@ class AdpostParseTest(unittest.TestCase):
         self.assertEqual(len(parsed["rows"]), 2)
         self.assertEqual(parsed["rows"][0]["impressions"], 1200)
         self.assertEqual(parsed["total"]["revenue"], 210)
+
+
+class FakeCookieContext:
+    """context.cookies() / context.add_cookies() 만 흉내내는 가짜 컨텍스트."""
+
+    def __init__(self, cookies=None):
+        self._cookies = list(cookies or [])
+        self.added_batches: list[list[dict]] = []
+
+    def cookies(self):
+        return list(self._cookies)
+
+    def add_cookies(self, cookies):
+        batch = list(cookies)
+        self.added_batches.append(batch)
+        self._cookies.extend(batch)
+
+    @property
+    def added(self):
+        return [c for batch in self.added_batches for c in batch]
+
+
+class FakeChromiumWithContext:
+    def __init__(self, context, fail_channel=False):
+        self.context = context
+        self.fail_channel = fail_channel
+        self.calls: list[dict] = []
+
+    def launch_persistent_context(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail_channel and kwargs.get("channel"):
+            raise RuntimeError("channel launch failed")
+        return self.context
+
+
+class FakePlaywrightWithContext:
+    def __init__(self, context, fail_channel=False):
+        self.chromium = FakeChromiumWithContext(context, fail_channel)
+
+
+ALLOWED_COOKIE_KEYS = {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite"}
+
+
+class CookieBackupTest(unittest.TestCase):
+    def _path(self, tmpdir: str) -> pathlib.Path:
+        return pathlib.Path(tmpdir) / ".home_auto_cookies.json"
+
+    def test_save_sets_expires_for_session_cookies(self):
+        cookies = [
+            {"name": "NID_AUT", "value": "a", "domain": ".naver.com", "path": "/", "expires": -1,
+             "httpOnly": True, "secure": True, "sameSite": "None"},
+            {"name": "NID_SES", "value": "b", "domain": ".naver.com", "path": "/", "expires": 0},
+            {"name": "NID_JST", "value": "c", "domain": ".naver.com", "path": "/"},  # expires 없음
+            {"name": "persistent", "value": "d", "domain": ".naver.com", "path": "/", "expires": 1999999999},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            ctx = FakeCookieContext(cookies)
+            with mock.patch.object(login_once, "COOKIES_BACKUP", path):
+                before = int(time.time())
+                count = login_once.save_cookies_backup(ctx)
+                after = int(time.time())
+            self.assertEqual(count, 4)
+            self.assertTrue(path.exists())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])  # 임시 파일 안 남음
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 4)
+            by_name = {c["name"]: c for c in saved}
+            for name in ("NID_AUT", "NID_SES", "NID_JST"):
+                self.assertGreaterEqual(by_name[name]["expires"], before + 30 * 86400)
+                self.assertLessEqual(by_name[name]["expires"], after + 30 * 86400)
+            self.assertEqual(by_name["persistent"]["expires"], 1999999999)
+            self.assertEqual(by_name["NID_AUT"]["sameSite"], "None")
+            self.assertTrue(by_name["NID_AUT"]["httpOnly"])
+            self.assertTrue(by_name["NID_AUT"]["secure"])
+            self.assertEqual(by_name["NID_AUT"]["value"], "a")
+
+    def test_save_empty_cookies_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            with mock.patch.object(login_once, "COOKIES_BACKUP", path):
+                self.assertEqual(login_once.save_cookies_backup(FakeCookieContext([])), 0)
+                self.assertEqual(login_once.save_cookies_backup(None), 0)
+            self.assertFalse(path.exists())
+
+    def test_save_accepts_explicit_cookies_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            with mock.patch.object(login_once, "COOKIES_BACKUP", path):
+                count = login_once.save_cookies_backup(
+                    None, cookies=[{"name": "NID_AUT", "value": "a", "domain": ".naver.com", "path": "/"}]
+                )
+            self.assertEqual(count, 1)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved[0]["name"], "NID_AUT")
+            self.assertGreater(saved[0]["expires"], int(time.time()) + 29 * 86400)
+
+    def test_all_scripts_have_backup_helpers(self):
+        for module in (login_once, naver_click, naver_blog_draft, adpost_check, designhub_upload):
+            with self.subTest(module=module.__name__):
+                self.assertTrue(callable(getattr(module, "save_cookies_backup", None)))
+        for module in (naver_click, naver_blog_draft, adpost_check, designhub_upload):
+            with self.subTest(module=module.__name__):
+                self.assertTrue(callable(getattr(module, "restore_cookies_backup", None)))
+
+    def test_each_script_saves_session_cookie_with_30_day_expiry(self):
+        for module in (login_once, naver_click, naver_blog_draft, adpost_check, designhub_upload):
+            with self.subTest(module=module.__name__):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = self._path(tmp)
+                    ctx = FakeCookieContext([
+                        {"name": "NID_AUT", "value": "a", "domain": ".naver.com", "path": "/", "expires": -1},
+                    ])
+                    with mock.patch.object(module, "COOKIES_BACKUP", path):
+                        count = module.save_cookies_backup(ctx)
+                    self.assertEqual(count, 1)
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertGreater(saved[0]["expires"], int(time.time()) + 29 * 86400)
+
+    def test_restore_missing_nid_cookies_and_skip_expired(self):
+        now = int(time.time())
+        backup = [
+            {"name": "NID_AUT", "value": "aut", "domain": ".naver.com", "path": "/",
+             "expires": now + 3600, "httpOnly": True, "secure": True, "sameSite": "Lax"},
+            {"name": "NID_SES", "value": "ses", "domain": ".naver.com", "path": "/",
+             "expires": now + 3600, "sameSite": "none"},
+            {"name": "EXPIRED", "value": "x", "domain": ".naver.com", "path": "/", "expires": now - 10},
+            {"name": "BADSITE", "value": "y", "domain": ".naver.com", "path": "/",
+             "expires": now + 3600, "sameSite": "weird"},
+        ]
+        for module in (naver_click, naver_blog_draft, adpost_check, designhub_upload):
+            with self.subTest(module=module.__name__):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = self._path(tmp)
+                    path.write_text(json.dumps(backup), encoding="utf-8")
+                    ctx = FakeCookieContext([
+                        {"name": "other", "value": "o", "domain": ".naver.com", "path": "/"},
+                    ])
+                    added = module.restore_cookies_backup(ctx, path=path)
+                    self.assertEqual(added, 3)
+                    names = sorted(c["name"] for c in ctx.added)
+                    self.assertEqual(names, ["BADSITE", "NID_AUT", "NID_SES"])
+                    by_name = {c["name"]: c for c in ctx.added}
+                    self.assertEqual(by_name["NID_AUT"]["value"], "aut")
+                    self.assertEqual(by_name["NID_AUT"]["sameSite"], "Lax")
+                    self.assertTrue(by_name["NID_AUT"]["httpOnly"])
+                    self.assertTrue(by_name["NID_AUT"]["secure"])
+                    self.assertEqual(by_name["NID_SES"]["sameSite"], "None")
+                    self.assertNotIn("sameSite", by_name["BADSITE"])
+                    for item in ctx.added:
+                        self.assertTrue(set(item) <= ALLOWED_COOKIE_KEYS, item)
+                    # 같은 백업으로 한 번 더 복원하면 이미 있는 쿠키라 0개
+                    self.assertEqual(module.restore_cookies_backup(ctx, path=path), 0)
+
+    def test_restore_only_adds_missing_when_one_cookie_present(self):
+        now = int(time.time())
+        backup = [
+            {"name": "NID_AUT", "value": "aut", "domain": ".naver.com", "path": "/", "expires": now + 3600},
+            {"name": "NID_SES", "value": "ses", "domain": ".naver.com", "path": "/", "expires": now + 3600},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            path.write_text(json.dumps(backup), encoding="utf-8")
+            ctx = FakeCookieContext([
+                {"name": "NID_AUT", "value": "live", "domain": ".naver.com", "path": "/", "expires": now + 100},
+            ])
+            added = naver_click.restore_cookies_backup(ctx, path=path)
+            self.assertEqual(added, 1)
+            self.assertEqual([c["name"] for c in ctx.added], ["NID_SES"])
+
+    def test_restore_missing_or_broken_file_is_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            ctx = FakeCookieContext([])
+            self.assertEqual(naver_click.restore_cookies_backup(ctx, path=path), 0)
+            path.write_text("{not json", encoding="utf-8")
+            self.assertEqual(naver_click.restore_cookies_backup(ctx, path=path), 0)
+            path.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+            self.assertEqual(naver_click.restore_cookies_backup(ctx, path=path), 0)
+            self.assertEqual(ctx.added, [])
+
+    def test_restore_skips_all_expired(self):
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            path.write_text(json.dumps([
+                {"name": "NID_AUT", "value": "a", "domain": ".naver.com", "path": "/", "expires": now - 1},
+            ]), encoding="utf-8")
+            ctx = FakeCookieContext([])
+            self.assertEqual(naver_click.restore_cookies_backup(ctx, path=path), 0)
+            self.assertEqual(ctx.added, [])
+
+    def test_restore_missing_expires_cookie_is_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            path.write_text(json.dumps([
+                {"name": "NID_SES", "value": "b", "domain": ".naver.com", "path": "/"},
+            ]), encoding="utf-8")
+            ctx = FakeCookieContext([])
+            self.assertEqual(naver_click.restore_cookies_backup(ctx, path=path), 1)
+            self.assertNotIn("expires", ctx.added[0])
+
+    def test_launch_context_restores_backup_after_launch(self):
+        now = int(time.time())
+        backup = [
+            {"name": "NID_AUT", "value": "aut", "domain": ".naver.com", "path": "/", "expires": now + 3600},
+            {"name": "NID_SES", "value": "ses", "domain": ".naver.com", "path": "/", "expires": now + 3600},
+        ]
+        for module in (naver_click, naver_blog_draft, adpost_check, designhub_upload):
+            with self.subTest(module=module.__name__):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = self._path(tmp)
+                    path.write_text(json.dumps(backup), encoding="utf-8")
+                    ctx = FakeCookieContext([])
+                    fake = FakePlaywrightWithContext(ctx)
+                    with mock.patch.object(module, "COOKIES_BACKUP", path), \
+                            mock.patch.dict(os.environ, {"HOME_AUTO_CHANNEL": ""}), \
+                            mock.patch.object(module, "CHROME_APP", pathlib.Path("/nope/Chrome.app")):
+                        out = module.launch_context(fake, headless=True)
+                    self.assertIs(out, ctx)
+                    self.assertEqual(sorted(c["name"] for c in ctx.added), ["NID_AUT", "NID_SES"])
+
+    def test_launch_context_restores_after_channel_fallback(self):
+        now = int(time.time())
+        backup = [
+            {"name": "NID_AUT", "value": "aut", "domain": ".naver.com", "path": "/", "expires": now + 3600},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            path.write_text(json.dumps(backup), encoding="utf-8")
+            ctx = FakeCookieContext([])
+            fake = FakePlaywrightWithContext(ctx, fail_channel=True)
+            with mock.patch.object(naver_click, "COOKIES_BACKUP", path), \
+                    mock.patch.dict(os.environ, {"HOME_AUTO_CHANNEL": "chrome"}):
+                out = naver_click.launch_context(fake, headless=True)
+            self.assertIs(out, ctx)
+            self.assertEqual(len(fake.chromium.calls), 2)
+            self.assertEqual([c["name"] for c in ctx.added], ["NID_AUT"])
+
+    def test_launch_context_without_backup_does_not_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._path(tmp)
+            ctx = FakeCookieContext([])
+            fake = FakePlaywrightWithContext(ctx)
+            with mock.patch.object(naver_click, "COOKIES_BACKUP", path), \
+                    mock.patch.dict(os.environ, {"HOME_AUTO_CHANNEL": ""}), \
+                    mock.patch.object(naver_click, "CHROME_APP", pathlib.Path("/nope/Chrome.app")):
+                naver_click.launch_context(fake, headless=True)
+            self.assertEqual(ctx.added, [])
 
 
 if __name__ == "__main__":
