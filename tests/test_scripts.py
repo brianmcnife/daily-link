@@ -1886,5 +1886,285 @@ class NaverBlogUploadImagesTest(unittest.TestCase):
         self.assertFalse(naver_blog_draft.upload_in_progress(frame))
 
 
+# ------------------------------------------------------------
+# 일반 크롬(CDP) 연결 우선 · 없으면 전용 프로필로 실행
+# ------------------------------------------------------------
+class FakeCdpPage:
+    def __init__(self, name="page"):
+        self.name = name
+        self.closed = False
+        self.listeners = {}
+        self.init_scripts = []
+
+    def on(self, event, handler):
+        self.listeners.setdefault(event, []).append(handler)
+
+    def add_init_script(self, script=None, path=None):
+        self.init_scripts.append(script)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCdpContext:
+    """CDP 로 붙은 일반 크롬의 컨텍스트 흉내 (사용자 탭이 이미 있는 상태)."""
+
+    def __init__(self, pages=None):
+        self._pages = list(pages or [])
+        self.closed = False
+        self.new_pages = []
+        self.default_timeout = None
+        self.cookies_added = []
+        self.events = []
+        self.init_scripts = []
+
+    @property
+    def pages(self):
+        return list(self._pages)
+
+    def new_page(self, *args, **kwargs):
+        page = FakeCdpPage(f"script-page-{len(self.new_pages) + 1}")
+        self.new_pages.append(page)
+        self._pages.append(page)
+        return page
+
+    def close(self):
+        self.closed = True
+
+    def set_default_timeout(self, ms):
+        self.default_timeout = ms
+
+    def on(self, event, handler):
+        self.events.append((event, handler))
+
+    def cookies(self):
+        return []
+
+    def add_cookies(self, cookies):
+        self.cookies_added.extend(cookies)
+
+    def add_init_script(self, script=None, path=None):
+        self.init_scripts.append(script)
+
+
+class FakeCdpBrowser:
+    def __init__(self, contexts=None):
+        self.contexts = list(contexts or [])
+        self.closed = False
+        self.new_context_calls = 0
+
+    def new_context(self):
+        self.new_context_calls += 1
+        ctx = FakeCdpContext()
+        self.contexts.append(ctx)
+        return ctx
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCdpChromium:
+    def __init__(self, browser, fail_connect=False):
+        self.browser = browser
+        self.fail_connect = fail_connect
+        self.connect_calls = []
+        self.launch_calls = []
+
+    def connect_over_cdp(self, url, **kwargs):
+        self.connect_calls.append(url)
+        if self.fail_connect:
+            raise RuntimeError("connect failed")
+        return self.browser
+
+    def launch_persistent_context(self, **kwargs):
+        self.launch_calls.append(kwargs)
+        return FakeCookieContext([])
+
+
+class FakeCdpPlaywright:
+    def __init__(self, browser, fail_connect=False):
+        self.chromium = FakeCdpChromium(browser, fail_connect=fail_connect)
+
+
+class CdpConnectTest(unittest.TestCase):
+    MODULES = (naver_click, naver_blog_draft, adpost_check, designhub_upload)
+    CDP_URL = "http://127.0.0.1:9222"
+    NO_BACKUP = pathlib.Path("/nonexistent-home-auto-cookies.json")
+
+    def test_cdp_reachable_connects_and_reuses_first_context(self):
+        for module in self.MODULES:
+            with self.subTest(module=module.__name__):
+                user_page = FakeCdpPage("user-tab")
+                user_ctx = FakeCdpContext([user_page])
+                browser = FakeCdpBrowser([user_ctx])
+                fake = FakeCdpPlaywright(browser)
+                messages = []
+                with mock.patch.dict(os.environ, {"HOME_AUTO_CDP_URL": ""}), \
+                        mock.patch.object(module, "cdp_reachable", return_value=True), \
+                        mock.patch.object(module, "COOKIES_BACKUP", self.NO_BACKUP):
+                    session = module.open_context(fake, headless=False, log=messages.append)
+                self.assertEqual(fake.chromium.connect_calls, [self.CDP_URL])
+                self.assertEqual(fake.chromium.launch_calls, [])
+                self.assertEqual(messages, ["[브라우저] 켜져 있는 일반 크롬(9222)에 연결했어요."])
+                self.assertIsInstance(session, module.CdpSession)
+                self.assertTrue(getattr(session, "cdp_attached", False))
+                self.assertIs(session._context, user_ctx)
+                # 사용자의 기존 탭은 스크립트 페이지로 잡히지 않는다
+                self.assertEqual(session.pages, [])
+                page = session.new_page()
+                self.assertEqual(session.pages, [page])
+                session.set_default_timeout(20_000)
+                self.assertEqual(user_ctx.default_timeout, 20_000)
+                session.close()
+                # context.close() 는 절대 부르지 않는다 → 사용자 창·탭 유지
+                self.assertFalse(user_ctx.closed)
+                self.assertFalse(user_page.closed)
+                # 스크립트가 연 페이지만 닫고 CDP 연결만 끊는다
+                self.assertTrue(page.closed)
+                self.assertTrue(browser.closed)
+
+    def test_cdp_page_event_and_cleanup_only_touch_script_pages(self):
+        user_page = FakeCdpPage("user-tab")
+        user_ctx = FakeCdpContext([user_page])
+        browser = FakeCdpBrowser([user_ctx])
+        fake = FakeCdpPlaywright(browser)
+        with mock.patch.object(naver_blog_draft, "cdp_reachable", return_value=True), \
+                mock.patch.object(naver_blog_draft, "COOKIES_BACKUP", self.NO_BACKUP):
+            session = naver_blog_draft.open_context(fake, headless=False, log=lambda m: None)
+        seen = []
+        session.on("page", lambda pg: seen.append(pg))
+        page = session.new_page()
+        self.assertEqual(seen, [page])
+        popup = FakeCdpPage("popup")
+        for handler in page.listeners.get("popup", []):
+            handler(popup)
+        self.assertEqual(session.pages, [page, popup])
+        self.assertEqual(seen, [page, popup])
+        self.assertNotIn(user_page, seen)
+        # 'page' 외의 이벤트는 실제 컨텍스트로 그대로 전달한다
+        session.on("close", lambda: None)
+        self.assertEqual(user_ctx.events[-1][0], "close")
+        session.close()
+        self.assertTrue(page.closed)
+        self.assertTrue(popup.closed)
+        self.assertFalse(user_page.closed)
+        self.assertFalse(user_ctx.closed)
+
+    def test_cdp_without_context_creates_new_context(self):
+        browser = FakeCdpBrowser([])
+        fake = FakeCdpPlaywright(browser)
+        with mock.patch.object(naver_click, "cdp_reachable", return_value=True), \
+                mock.patch.object(naver_click, "COOKIES_BACKUP", self.NO_BACKUP):
+            session = naver_click.open_context(fake, headless=False, log=lambda m: None)
+        self.assertEqual(browser.new_context_calls, 1)
+        self.assertIs(session._context, browser.contexts[0])
+
+    def test_cdp_restores_missing_cookies_from_backup(self):
+        now = int(time.time())
+        backup = [
+            {"name": "NID_AUT", "value": "aut", "domain": ".naver.com", "path": "/",
+             "expires": now + 3600},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / ".home_auto_cookies.json"
+            path.write_text(json.dumps(backup), encoding="utf-8")
+            user_ctx = FakeCdpContext([FakeCdpPage("user-tab")])
+            browser = FakeCdpBrowser([user_ctx])
+            fake = FakeCdpPlaywright(browser)
+            with mock.patch.object(naver_click, "COOKIES_BACKUP", path), \
+                    mock.patch.object(naver_click, "cdp_reachable", return_value=True):
+                naver_click.open_context(fake, headless=False, log=lambda m: None)
+            self.assertEqual([c["name"] for c in user_ctx.cookies_added], ["NID_AUT"])
+
+    def test_cdp_init_script_applies_only_to_script_pages(self):
+        user_page = FakeCdpPage("user-tab")
+        user_ctx = FakeCdpContext([user_page])
+        browser = FakeCdpBrowser([user_ctx])
+        fake = FakeCdpPlaywright(browser)
+        with mock.patch.object(designhub_upload, "cdp_reachable", return_value=True), \
+                mock.patch.object(designhub_upload, "COOKIES_BACKUP", self.NO_BACKUP):
+            session = designhub_upload.open_context(fake, headless=False, log=lambda m: None)
+            session.add_init_script("window.showOpenFilePicker = undefined;")
+            page = session.new_page()
+        self.assertEqual(user_ctx.init_scripts, [])
+        self.assertEqual(page.init_scripts, ["window.showOpenFilePicker = undefined;"])
+
+    def test_cdp_unreachable_falls_back_to_launch_persistent_context(self):
+        for module in self.MODULES:
+            with self.subTest(module=module.__name__):
+                ctx = FakeCookieContext([])
+                fake = FakePlaywrightWithContext(ctx)
+                messages = []
+                with mock.patch.object(module, "cdp_reachable", return_value=False), \
+                        mock.patch.object(module, "COOKIES_BACKUP", self.NO_BACKUP), \
+                        mock.patch.dict(os.environ, {"HOME_AUTO_CHANNEL": ""}), \
+                        mock.patch.object(module, "CHROME_APP", pathlib.Path("/nope/Chrome.app")):
+                    out = module.open_context(fake, headless=True, log=messages.append)
+                self.assertIs(out, ctx)
+                self.assertEqual(len(fake.chromium.calls), 1)
+                self.assertEqual(messages, ["[브라우저] 일반 크롬(9222)이 없어 전용 프로필로 실행합니다."])
+
+    def test_cdp_connect_failure_falls_back_to_launch(self):
+        browser = FakeCdpBrowser([FakeCdpContext()])
+        fake = FakeCdpPlaywright(browser, fail_connect=True)
+        messages = []
+        with mock.patch.object(naver_click, "cdp_reachable", return_value=True), \
+                mock.patch.object(naver_click, "COOKIES_BACKUP", self.NO_BACKUP), \
+                mock.patch.dict(os.environ, {"HOME_AUTO_CHANNEL": ""}), \
+                mock.patch.object(naver_click, "CHROME_APP", pathlib.Path("/nope/Chrome.app")):
+            out = naver_click.open_context(fake, headless=True, log=messages.append)
+        self.assertIsInstance(out, FakeCookieContext)
+        self.assertEqual(len(fake.chromium.launch_calls), 1)
+        self.assertTrue(any("연결하지 못했어요" in m for m in messages))
+
+    def test_home_auto_cdp_url_env_is_used(self):
+        browser = FakeCdpBrowser([FakeCdpContext()])
+        fake = FakeCdpPlaywright(browser)
+        messages = []
+        with mock.patch.dict(os.environ, {"HOME_AUTO_CDP_URL": "http://127.0.0.1:9333"}), \
+                mock.patch.object(naver_click, "cdp_reachable", return_value=True), \
+                mock.patch.object(naver_click, "COOKIES_BACKUP", self.NO_BACKUP):
+            naver_click.open_context(fake, headless=False, log=messages.append)
+        self.assertEqual(fake.chromium.connect_calls, ["http://127.0.0.1:9333"])
+        self.assertEqual(messages, ["[브라우저] 켜져 있는 일반 크롬(9333)에 연결했어요."])
+
+    def test_cdp_reachable_checks_json_version_url(self):
+        seen = {}
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(url, timeout=None):
+            seen["url"] = url
+            seen["timeout"] = timeout
+            return FakeResponse()
+
+        with mock.patch.object(naver_click.urllib.request, "urlopen", side_effect=fake_urlopen):
+            self.assertTrue(naver_click.cdp_reachable("http://127.0.0.1:9222"))
+        self.assertEqual(seen["url"], "http://127.0.0.1:9222/json/version")
+        self.assertLessEqual(seen["timeout"], 1.0)
+
+    def test_cdp_reachable_false_when_urlopen_fails(self):
+        for module in self.MODULES:
+            with self.subTest(module=module.__name__):
+                with mock.patch.object(module.urllib.request, "urlopen", side_effect=OSError("refused")):
+                    self.assertFalse(module.cdp_reachable("http://127.0.0.1:9222"))
+
+    def test_start_chrome_script_present(self):
+        path = SCRIPTS_DIR / "start_chrome.sh"
+        self.assertTrue(path.exists())
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("http://127.0.0.1:9222/json/version", text)
+        self.assertIn("--remote-debugging-port=9222", text)
+        self.assertIn(".home_auto_chrome_cdp", text)
+        self.assertIn("nohup", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

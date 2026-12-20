@@ -368,6 +368,153 @@ def launch_context(p, *, headless: bool, args: list[str] | None = None, **extra)
     return context
 
 
+# ------------------------------------------------------------
+# 일반 크롬(CDP) 연결 우선 · 없으면 전용 프로필로 실행
+# ------------------------------------------------------------
+CDP_URL_DEFAULT = "http://127.0.0.1:9222"
+CDP_CHECK_TIMEOUT = 1.0
+
+
+def _cdp_url() -> str:
+    """HOME_AUTO_CDP_URL (기본 http://127.0.0.1:9222)."""
+    return os.environ.get("HOME_AUTO_CDP_URL", "").strip() or CDP_URL_DEFAULT
+
+
+def _cdp_label(cdp_url: str) -> str:
+    """로그에 쓸 포트 번호 (예: 9222)."""
+    try:
+        port = urllib.parse.urlparse(cdp_url).port
+    except Exception:  # noqa: BLE001
+        port = None
+    return str(port or 9222)
+
+
+def cdp_reachable(cdp_url: str | None = None, timeout: float = CDP_CHECK_TIMEOUT) -> bool:
+    """켜져 있는 일반 크롬의 CDP 포트(/json/version)가 응답하는지 빠르게 확인합니다."""
+    url = (cdp_url or _cdp_url()).rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/json/version", timeout=timeout) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            return 200 <= status < 300
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class CdpSession:
+    """일반 크롬(CDP)에 붙었을 때 쓰는 컨텍스트 래퍼.
+
+    · context.close() 를 불러도 사용자의 크롬 창·탭은 닫지 않습니다.
+      스크립트가 연 페이지만 닫고 CDP 연결만 끊습니다(browser.close()).
+    · context.pages 는 스크립트가 연 페이지(새 탭·팝업)만 돌려줍니다.
+    """
+
+    def __init__(self, browser, context):
+        self._browser = browser
+        self._context = context
+        self._own_pages: list = []
+        self._page_handlers: list = []
+        self._init_scripts: list = []
+        self._closed = False
+        self.cdp_attached = True
+
+    @property
+    def pages(self):
+        return list(self._own_pages)
+
+    def _adopt(self, page):
+        if page in self._own_pages:
+            return page
+        self._own_pages.append(page)
+        try:
+            page.on("popup", self._adopt)
+        except Exception:  # noqa: BLE001
+            pass
+        for handler in list(self._page_handlers):
+            try:
+                handler(page)
+            except Exception:  # noqa: BLE001
+                pass
+        return page
+
+    def new_page(self, *args, **kwargs):
+        page = self._context.new_page(*args, **kwargs)
+        for script in list(self._init_scripts):
+            try:
+                page.add_init_script(script=script)
+            except Exception:  # noqa: BLE001
+                pass
+        return self._adopt(page)
+
+    def add_init_script(self, script=None, path=None):
+        """이 세션에서 새로 여는 페이지에만 적용합니다 (사용자 탭에 영향 없음)."""
+        if script is None and path is not None:
+            try:
+                script = pathlib.Path(path).read_text(encoding="utf-8")
+            except OSError:
+                return
+        if script is not None:
+            self._init_scripts.append(script)
+
+    def on(self, event, handler):
+        """'page' 이벤트는 스크립트가 연 페이지에만 전달합니다."""
+        if event == "page":
+            self._page_handlers.append(handler)
+            return
+        return self._context.on(event, handler)
+
+    def close(self):
+        """스크립트가 연 페이지만 닫고 CDP 연결만 끊습니다 (크롬 창은 그대로)."""
+        if self._closed:
+            return
+        self._closed = True
+        for page in list(self._own_pages):
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._own_pages.clear()
+        try:
+            self._browser.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+
+def open_context(p, *, headless: bool, args: list[str] | None = None, log=None, **extra):
+    """일반 크롬(CDP)이 켜져 있으면 거기에 연결하고, 없으면 전용 프로필로 실행합니다."""
+    cdp_url = _cdp_url()
+    label = _cdp_label(cdp_url)
+    if cdp_reachable(cdp_url):
+        try:
+            browser = p.chromium.connect_over_cdp(cdp_url)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            session = CdpSession(browser, context)
+            restore_cookies_backup(session)
+            message = f"[브라우저] 켜져 있는 일반 크롬({label})에 연결했어요."
+            if log is not None:
+                log(message)
+            else:
+                print(message, flush=True)
+            return session
+        except Exception as exc:  # noqa: BLE001
+            message = (
+                f"[브라우저] 일반 크롬({label})에 연결하지 못했어요({exc.__class__.__name__}) "
+                "→ 전용 프로필로 실행합니다."
+            )
+            if log is not None:
+                log(message)
+            else:
+                print(message, file=sys.stderr, flush=True)
+    message = f"[브라우저] 일반 크롬({label})이 없어 전용 프로필로 실행합니다."
+    if log is not None:
+        log(message)
+    else:
+        print(message, flush=True)
+    return launch_context(p, headless=headless, args=args, **extra)
+
+
 def _visible_role(root, role: str, pattern: str):
     """보이는 role 요소 하나를 찾아 돌려줍니다 (없으면 None)."""
     try:
@@ -705,11 +852,12 @@ def main() -> int:
 
     try:
         with sync_playwright() as p:
-            context = launch_context(
+            context = open_context(
                 p,
                 headless=args.headless,
                 args=["--start-maximized"] if not args.headless else [],
                 accept_downloads=True,
+                log=log,
             )
             # 사이트가 showOpenFilePicker() 를 부르면 숨은 <input type=file> 대신 OS 파일 창이 떠서
             # 자동화가 막힐 수 있어, 파일 선택 API 를 비워 두어 기본 input 경로를 쓰게 합니다.
