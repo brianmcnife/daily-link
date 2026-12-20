@@ -1,21 +1,29 @@
-# 2026-12-20 네이버페이 클릭 적립 (자동 생성 · 총 10건 / 최대 60원)
-# HIGHEND 홀리데이 10원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261220_1549
-# HIGHEND 홀리데이 5원 (1)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261220_1550
-# HIGHEND 홀리데이 5원 (2)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261220_1577
-# SK Telecom T 로밍 12원
-https://ofw.adison.co/u/naverpay/ads/1284617
-# 모두투어 12원 (08시 오픈)
+# 2026-12-21 네이버페이 클릭·체류 적립 (최대 105원)
+# 롯데마트 제타 (15원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122102_2612_1137
+# 컬리N마트 (15원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026120108_2612_1026
+# DB손해보험 (10원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_20261221_2612_2_1522
+# 정관장 1 (10원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261221_1716
+# 정관장 2 (5원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261221_1755
+# 정관장 3 (5원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_261221_1766
+# 네이버예약 (5원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026112401_2612_1221
+# Npay 혜택 (1원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261221
+# Npay 대출 (1원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_loan_261221
+# Npay 우리카드 (1원)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_wooricard_261221
+# 모두투어 08시 오픈 (12원)
 https://ofw.adison.co/u/naverpay/ads/1287751
-# 제주항공 12원 (08시 오픈·모바일)
+# 제주항공 08시 오픈 (12원)
 https://ofw.adison.co/u/naverpay/ads/889076
-# 네이버 운세 1원
+# SK Telecom T 로밍 (12원)
+https://ofw.adison.co/u/naverpay/ads/1284617
+# 네이버 운세 (1원)
 https://ofw.adison.co/u/naverpay/ads/730013
-# Npay 결제혜택 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_seasonal_261220
-# Npay 혜택 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261220
-# Npay 해외QR결제 중국 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_global_china_261220
