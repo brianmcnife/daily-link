@@ -1512,17 +1512,27 @@ class TelegramCardCommandTest(unittest.TestCase):
 # 네이버 블로그 upload_images (오탐 방지 · 개별사진 모달 · 이미지 수 증가 대기)
 # ------------------------------------------------------------
 class _FakeEl:
-    def __init__(self, text="", visible=True, on_click=None):
+    def __init__(self, text="", visible=True, on_click=None, aria_label=None):
         self.text = text
         self.visible = visible
         self.on_click = on_click
+        self.aria_label = aria_label
         self.clicks = 0
+        self.scrolled = 0
 
     def is_visible(self):
         return self.visible
 
     def inner_text(self, timeout=None):
         return self.text
+
+    def get_attribute(self, name):
+        if name == "aria-label":
+            return self.aria_label
+        return None
+
+    def scroll_into_view_if_needed(self, timeout=None):
+        self.scrolled += 1
 
     def click(self, timeout=None):
         self.clicks += 1
@@ -1559,6 +1569,16 @@ class _FakeLoc:
         if not self._els:
             return ""
         return self._els[0].inner_text(timeout=timeout)
+
+    def get_attribute(self, name):
+        if not self._els:
+            return None
+        return self._els[0].get_attribute(name)
+
+    def scroll_into_view_if_needed(self, timeout=None):
+        if not self._els:
+            return None
+        return self._els[0].scroll_into_view_if_needed(timeout=timeout)
 
     def click(self, timeout=None):
         if not self._els:
@@ -1884,6 +1904,100 @@ class NaverBlogUploadImagesTest(unittest.TestCase):
         self.assertTrue(naver_blog_draft.upload_in_progress(frame))
         frame.selectors[".se-state-error-text"] = lambda: [_FakeEl("전송중...", visible=False)]
         self.assertFalse(naver_blog_draft.upload_in_progress(frame))
+
+
+# ------------------------------------------------------------
+# 네이버 블로그 click_save('저장' 버튼 인식 · '저장 1' 배지 · '발행' 금지)
+# ------------------------------------------------------------
+class NaverBlogClickSaveTest(unittest.TestCase):
+    def _run(self, roots):
+        logs = []
+        label = naver_blog_draft.click_save(roots, mock.Mock(), logs.append)
+        return label, logs
+
+    def test_save_labels_and_count_badge_are_clicked(self):
+        for raw in ("저장", "저장 1", "저장\n0", "임시저장", "임시 저장", "저장하기", "저장 12"):
+            with self.subTest(raw=raw):
+                el = _FakeEl(raw)
+                root = _FakeRoot(selectors={"button[class*='save_btn']": [el]})
+                label, logs = self._run([root])
+                self.assertEqual(el.clicks, 1)
+                self.assertTrue(label)
+                self.assertEqual(label, re.sub(r"\s+", " ", raw.strip()))
+                self.assertIn("(발행 아님)", logs[-1])
+
+    def test_never_clicks_publish_or_destructive_labels(self):
+        for raw in ("발행", "저장 후 발행", "발행하기", "예약발행", "공개", "삭제", "publish", "Delete"):
+            with self.subTest(raw=raw):
+                el = _FakeEl(raw)
+                root = _FakeRoot(
+                    selectors={
+                        "button:has-text('저장')": [el],
+                        "a:has-text('저장')": [el],
+                        "button": [el],
+                    },
+                    roles={"button": [el]},
+                )
+                label, logs = self._run([root])
+                self.assertEqual(label, "")
+                self.assertEqual(el.clicks, 0)
+                self.assertEqual(logs, [])
+
+    def test_aria_label_is_used_when_text_is_empty_or_icon_only(self):
+        el = _FakeEl("", aria_label="저장")
+        root = _FakeRoot(selectors={"a:has-text('저장')": [el]})
+        label, _ = self._run([root])
+        self.assertEqual(el.clicks, 1)
+        self.assertEqual(label, "저장")
+
+    def test_aria_label_cannot_rescue_publish_button(self):
+        el = _FakeEl("발행", aria_label="저장")
+        root = _FakeRoot(selectors={"button": [el]}, roles={"button": [el]})
+        label, _ = self._run([root])
+        self.assertEqual(label, "")
+        self.assertEqual(el.clicks, 0)
+
+    def test_hidden_save_button_is_skipped(self):
+        el = _FakeEl("저장 1", visible=False)
+        root = _FakeRoot(selectors={"button[class*='save_btn']": [el], "button": [el]})
+        label, _ = self._run([root])
+        self.assertEqual(label, "")
+        self.assertEqual(el.clicks, 0)
+
+    def test_fast_selector_avoids_scanning_all_buttons(self):
+        others = [_FakeEl(f"다른 버튼 {i}") for i in range(60)]
+        save = _FakeEl("저장 1")
+        root = _FakeRoot(selectors={
+            "button": others + [save],
+            "a:has-text('저장')": [save],
+        })
+        label, _ = self._run([root])
+        self.assertEqual(label, "저장 1")
+        self.assertEqual(save.clicks, 1)
+        self.assertTrue(all(el.clicks == 0 for el in others))
+        self.assertNotIn(("selector", "button"), root.queried)
+
+    def test_fallback_button_scan_still_finds_save(self):
+        save = _FakeEl("저장 1")
+        root = _FakeRoot(selectors={"button": [_FakeEl("목록"), save]})
+        label, _ = self._run([root])
+        self.assertEqual(label, "저장 1")
+        self.assertEqual(save.clicks, 1)
+
+    def test_role_fallback_finds_save(self):
+        save = _FakeEl("저장")
+        root = _FakeRoot(roles={"button": [save]})
+        label, _ = self._run([root])
+        self.assertEqual(label, "저장")
+        self.assertEqual(save.clicks, 1)
+
+    def test_label_helpers(self):
+        for good in ("저장", "저장 0", "저장 1", "저장\n1", "임시저장", "임시 저장", "저장하기"):
+            self.assertTrue(naver_blog_draft._is_save_label(good), good)
+        for bad in ("발행", "저장 후 발행", "임시저장 후 발행", "예약발행", "공개", "저장 및 공개", "삭제", "delete", "publish"):
+            self.assertFalse(naver_blog_draft._is_save_label(bad), bad)
+        for word in ("발행", "publish", "공개", "예약", "삭제", "delete"):
+            self.assertIn(word, naver_blog_draft.NEVER_PRESS)
 
 
 # ------------------------------------------------------------

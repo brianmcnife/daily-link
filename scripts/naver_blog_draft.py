@@ -41,6 +41,7 @@ COOKIES_BACKUP = pathlib.Path.home() / ".home_auto_cookies.json"
 COOKIE_BACKUP_DAYS = 30
 _COOKIE_SAMESITE = {"strict": "Strict", "lax": "Lax", "none": "None"}
 CACHE_DIR = HERE / "downloads_cache"
+LOG_DIR = HERE / "logs"
 
 RAW_BASE = "https://raw.githubusercontent.com/brianmcnife/daily-link/main/"
 DRAFT_URL = RAW_BASE + "naver-blog/draft.json"
@@ -48,7 +49,7 @@ WRITE_URL = "https://blog.naver.com/PostWriteForm.naver?blogId=brianmcnife"
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) HomeAuto/1.0"
 SELECT_ALL = "Meta+a" if sys.platform == "darwin" else "Control+a"
-NEVER_PRESS = ("발행", "publish")
+NEVER_PRESS = ("발행", "publish", "공개", "예약", "삭제", "delete")
 
 
 def _reexec_with_venv() -> None:
@@ -1000,54 +1001,147 @@ def upload_images(roots, frame, page, image_paths: list[pathlib.Path], log) -> b
 # ------------------------------------------------------------
 # 저장 (임시저장) — '발행' 금지
 # ------------------------------------------------------------
+SAVE_LABEL_RE = re.compile(r"^\s*(?:임시\s*저장|저장(?:\s*하기)?)(?:\s*\d+)?\s*$")
+SAVE_FAST_SELECTORS = (
+    "[data-click-area='tpb.save']",
+    "button[class*='save_btn']",
+    "button:has-text('저장')",
+    "[role='button']:has-text('저장')",
+    "a:has-text('저장')",
+)
+SAVE_FALLBACK_LIMIT = 120
+
+
+def _normalize_label(label: str) -> str:
+    return re.sub(r"\s+", " ", (label or "").strip())
+
+
 def _label_is_safe(label: str) -> bool:
-    low = label.lower()
+    low = (label or "").lower()
     return not any(bad in low for bad in NEVER_PRESS)
 
 
+def _is_save_label(label: str) -> bool:
+    """'저장', '저장 0', '저장 1', '저장하기', '임시저장', '임시 저장' 만 저장 버튼으로 인정합니다."""
+    label = _normalize_label(label)
+    if not label or not _label_is_safe(label):
+        return False
+    return bool(SAVE_LABEL_RE.match(label))
+
+
+def _read_element_labels(el) -> list[str]:
+    """요소의 화면 글자(inner_text)와 aria-label 을 정리해 돌려줍니다."""
+    raw_labels: list[str] = []
+    try:
+        raw_labels.append(el.inner_text(timeout=1500) or "")
+    except TypeError:
+        try:
+            raw_labels.append(el.inner_text() or "")
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        raw_labels.append(el.get_attribute("aria-label") or "")
+    except Exception:
+        pass
+    labels: list[str] = []
+    for raw in raw_labels:
+        normalized = _normalize_label(str(raw))
+        if normalized and normalized not in labels:
+            labels.append(normalized)
+    return labels
+
+
+def _save_label_of(el) -> str:
+    """'저장' 계열 버튼이면 누를 라벨을 돌려주고, 아니면 빈 문자열.
+
+    화면 글자·aria-label 중 하나라도 발행·공개·예약·삭제 같은 단어가 있으면
+    절대 누르지 않습니다.
+    """
+    labels = _read_element_labels(el)
+    if not labels:
+        return ""
+    if any(not _label_is_safe(label) for label in labels):
+        return ""
+    for label in labels:
+        if _is_save_label(label):
+            return label
+    return ""
+
+
+def _click_save_element(el, log) -> str:
+    try:
+        if not el.is_visible():
+            return ""
+    except Exception:
+        return ""
+    label = _save_label_of(el)
+    if not label:
+        return ""
+    try:
+        el.scroll_into_view_if_needed(timeout=1500)
+    except Exception:
+        pass
+    try:
+        el.click(timeout=5000)
+    except Exception:
+        return ""
+    log(f"[저장] '{label}' 버튼 클릭 (발행 아님)")
+    return label
+
+
 def click_save(roots, page, log) -> str:
-    """상단 '저장'(임시저장) 버튼만 누릅니다. '발행' 은 절대 누르지 않습니다."""
+    """상단 '저장'(임시저장) 버튼만 누릅니다. '발행' 은 절대 누르지 않습니다.
+
+    1) 저장 버튼용 지정 선택자를 먼저 찾습니다. (CDP 연결에서도 왕복이 적어 빠름)
+    2) 못 찾으면 button 전체를 제한된 개수만 훑습니다. (안전망)
+    3) 마지막으로 role=button 의 이름이 '저장' 계열인 요소를 찾습니다.
+    """
+    for root in roots:
+        for selector in SAVE_FAST_SELECTORS:
+            try:
+                loc = root.locator(selector)
+                total = min(loc.count(), 8)
+            except Exception:
+                continue
+            for i in range(total):
+                try:
+                    el = loc.nth(i)
+                except Exception:
+                    continue
+                label = _click_save_element(el, log)
+                if label:
+                    return label
     for root in roots:
         try:
             buttons = root.locator("button")
-            total = min(buttons.count(), 250)
+            total = min(buttons.count(), SAVE_FALLBACK_LIMIT)
         except Exception:
             continue
         for i in range(total):
-            btn = buttons.nth(i)
             try:
-                if not btn.is_visible():
-                    continue
-                raw = (btn.inner_text() or "").strip()
-                if not raw:
-                    raw = (btn.get_attribute("aria-label") or "").strip()
+                btn = buttons.nth(i)
             except Exception:
                 continue
-            label = re.sub(r"\s+", " ", raw)
-            if not label or not _label_is_safe(label):
-                continue
-            if label in ("저장", "임시저장", "저장하기", "임시 저장"):
-                try:
-                    btn.click(timeout=5000)
-                    log(f"[저장] '{label}' 버튼 클릭 (발행 아님)")
-                    return label
-                except Exception:
-                    continue
+            label = _click_save_element(btn, log)
+            if label:
+                return label
     # role 기반 마지막 시도
     for root in roots:
         try:
-            loc = root.get_by_role("button", name=re.compile(r"^\s*저장\s*$"))
-            for i in range(min(loc.count(), 4)):
-                el = loc.nth(i)
-                if not el.is_visible():
-                    continue
-                label = re.sub(r"\s+", " ", (el.inner_text() or "").strip())
-                if label and _label_is_safe(label):
-                    el.click(timeout=5000)
-                    log(f"[저장] '{label}' 버튼 클릭 (발행 아님)")
-                    return label
+            loc = root.get_by_role("button", name=SAVE_LABEL_RE)
+            total = min(loc.count(), 8)
         except Exception:
             continue
+        for i in range(total):
+            try:
+                el = loc.nth(i)
+            except Exception:
+                continue
+            label = _click_save_element(el, log)
+            if label:
+                return label
     return ""
 
 
@@ -1096,7 +1190,7 @@ def main() -> int:
     args = parser.parse_args()
 
     today = dt.date.today().isoformat()
-    log = make_logger(HERE / "logs" / f"{today}.log")
+    log = make_logger(LOG_DIR / f"{today}.log")
     log("=" * 56)
     log(f"네이버 블로그 임시저장 시작 (headless={args.headless})")
     log(f"[초안] {args.draft}")
@@ -1271,6 +1365,13 @@ def main() -> int:
             label = click_save(roots, page, log)
             if not label:
                 log("[오류] 상단 '저장' 버튼을 찾지 못했어요. (발행 버튼은 누르지 않았습니다)")
+                try:
+                    LOG_DIR.mkdir(parents=True, exist_ok=True)
+                    shot_path = LOG_DIR / "blog-error-latest.png"
+                    page.screenshot(path=str(shot_path))
+                    log(f"[오류] 화면 캡처 저장: {shot_path}")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[오류] 화면 캡처 저장 실패 ({exc.__class__.__name__})")
                 try:
                     context.close()
                 except Exception:
