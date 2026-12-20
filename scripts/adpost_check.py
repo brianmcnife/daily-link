@@ -14,7 +14,17 @@
 #    python3 adpost_check.py --headless      # 창 없이 실행 (자동 실행이 창을 못 열 때)
 #    HOME_AUTO_CHANNEL=chrome python3 adpost_check.py   # 맥에 깔린 크롬 사용
 #
-#  종료 코드: 0 정상 / 1 오류 / 2 세팅 필요 / 3 로그인 세션 만료
+#  조회 결과를 Gmail로 자동 발송 (매일 09:20)
+#    python3 adpost_check.py --mail            # 결과를 본인 Gmail(iloveshinji@gmail.com)로 발송
+#    python3 adpost_check.py --install-cron    # 매일 09:20 --mail 실행을 crontab에 등록 (기존 cron 줄 유지)
+#   · 카드 문자 메일(card_sms_check.py)과 같은 설정을 그대로 씁니다(새 비밀번호 세팅 불필요):
+#       ~/.home_auto_gmail_app_pw.txt (Google 앱 비밀번호 16자리, 0600)
+#       ~/.home_auto_gmail.json (선택: {"to": "...", "user": "..."})
+#   · 제목: [애드포스트] YYYY-MM-DD 수익 현황  (KST 날짜)
+#   · 로그인 세션이 만료됐으면(종료 코드 3) [애드포스트] YYYY-MM-DD 로그인 세션 만료 메일을 보냅니다.
+#   · 받는 주소는 --to 또는 ~/.home_auto_gmail.json 으로 바꿀 수 있어요.
+#
+#  종료 코드: 0 정상 / 1 오류 / 2 세팅 필요(로그인 프로필 · Gmail 앱 비밀번호 없음) / 3 로그인 세션 만료
 # ============================================================
 from __future__ import annotations
 
@@ -24,6 +34,8 @@ import json
 import os
 import pathlib
 import re
+import smtplib
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -42,6 +54,7 @@ REPORT_SCREENSHOT_PATH = LOG_DIR / "adpost-report-latest.png"
 HOME_URL = "https://adpost.naver.com/"
 MAIN_URL = "https://adpost.naver.com/main"
 REPORT_URL = "https://adpost.naver.com/report/revenue"
+KST = dt.timezone(dt.timedelta(hours=9))
 
 LOGIN_URL_HINTS = ("nid.naver.com", "nidlogin")
 LOGIN_TEXT_HINTS = ("애드포스트 시작하기",)
@@ -785,21 +798,18 @@ def _save_screenshot(page, path: pathlib.Path, label: str, log) -> None:
 
 
 # ------------------------------------------------------------
-# 실행
+# 조회
 # ------------------------------------------------------------
-def main() -> int:
-    parser = argparse.ArgumentParser(description="네이버 애드포스트 수익·노출·클릭 현황을 조회합니다.")
-    parser.add_argument("--headless", action="store_true", help="창 없이 실행 (자동 실행이 창을 못 열 때)")
-    args = parser.parse_args()
+def collect_summary(headless: bool = False, log=None, now: dt.datetime | None = None) -> tuple[int, str]:
+    """애드포스트 홈 대시보드와 수입 보고서를 읽어 요약 문자열을 돌려줍니다.
 
-    today = dt.date.today().isoformat()
-    log = make_logger(LOG_DIR / f"{today}.log")
-    log("=" * 56)
-    log(f"네이버 애드포스트 조회 시작 (headless={args.headless})")
-
+    돌려주는 값: (종료 코드, 요약) — 0 정상 / 1 오류 / 3 로그인 세션 만료
+    """
+    if log is None:
+        log = make_logger(LOG_DIR / f"{dt.date.today().isoformat()}.log")
     if not PROFILE_DIR.exists():
         log(f"[중단] 로그인 프로필이 없어요({PROFILE_DIR}). 먼저 'python3 login_once.py' 를 실행해 주세요.")
-        return 1
+        return 1, ""
 
     dashboard_text = ""
     report_text = ""
@@ -808,8 +818,8 @@ def main() -> int:
         with sync_playwright() as p:
             context = open_context(
                 p,
-                headless=args.headless,
-                args=["--start-maximized"] if not args.headless else [],
+                headless=headless,
+                args=["--start-maximized"] if not headless else [],
                 log=log,
             )
             context.set_default_timeout(20_000)
@@ -824,14 +834,14 @@ def main() -> int:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-                return 1
+                return 1, ""
             page.wait_for_timeout(2000)
             if is_login_expired(page):
                 try:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-                return _login_expired_exit(log)
+                return _login_expired_exit(log), ""
             log(f"[접속] {page.url[:100]}")
 
             # 2) 홈 대시보드
@@ -846,7 +856,7 @@ def main() -> int:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-                return _login_expired_exit(log)
+                return _login_expired_exit(log), ""
 
             arrived = wait_for_text(page, lambda t: any(m in t for m in DASHBOARD_MARKERS), 15.0)
             if not arrived:
@@ -865,7 +875,7 @@ def main() -> int:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-                return _login_expired_exit(log)
+                return _login_expired_exit(log), ""
             dashboard_text = read_body_text(page)
             _save_screenshot(page, SCREENSHOT_PATH, "홈 대시보드", log)
 
@@ -880,7 +890,7 @@ def main() -> int:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-                return _login_expired_exit(log)
+                return _login_expired_exit(log), ""
             log(f"[접속] {page.url[:100]}")
             report_ready = wait_for_text(
                 page, lambda t: ("노출수" in t and "클릭수" in t), 20.0
@@ -907,12 +917,12 @@ def main() -> int:
                 pass
     except KeyboardInterrupt:
         log("[중단] 사용자가 중지했어요.")
-        return 130
+        return 130, ""
     except Exception as exc:  # noqa: BLE001
         log(f"[오류] 브라우저 실행 실패({exc.__class__.__name__}): {exc}")
-        if not args.headless:
+        if not headless:
             log("       창을 못 여는 환경이면 --headless 를 붙여 다시 실행해 보세요.")
-        return 1
+        return 1, ""
 
     # 4) 본문에서 핵심 숫자 추출
     dashboard = parse_dashboard(dashboard_text)
@@ -920,18 +930,249 @@ def main() -> int:
     got_dashboard = any(dashboard.get(key) for key in ALL_LABELS)
     got_report = bool(report.get("rows") or report.get("total"))
 
-    summary = format_summary(dashboard, report)
+    summary = format_summary(dashboard, report, when=now)
     log("-" * 56)
-    print("\n" + summary, flush=True)
     log(
         f"조회 완료 · 홈 대시보드={'확인' if got_dashboard else '못함'}"
         f" · 수입 보고서={'확인' if got_report else '못함'}"
     )
-    log("=" * 56)
     if not (got_dashboard or got_report):
         log("[오류] 페이지에서 애드포스트 숫자(잔액·노출·클릭)를 찾지 못했어요. 화면이 바뀌었는지 확인해 주세요.")
+        return 1, summary
+    return 0, summary
+
+
+# ------------------------------------------------------------
+# 조회 결과 · 로그인 만료 → Gmail 자동 발송 (매일 09:20 cron)
+#   · 카드 문자 메일(card_sms_check.py)과 같은 설정을 그대로 씁니다(새 비밀번호 세팅 불필요):
+#       ~/.home_auto_gmail_app_pw.txt (Google 앱 비밀번호 16자리, 0600)
+#       ~/.home_auto_gmail.json (선택: {"to": "...", "user": "..."})
+#   · 저장소·SMTP 코드는 card_sms_check.py 를 그대로 재사용합니다.
+# ------------------------------------------------------------
+MAIL_SUBJECT_PREFIX = "[애드포스트]"
+MAIL_SUBJECT_REVENUE = "수익 현황"
+MAIL_SUBJECT_EXPIRED = "로그인 세션 만료"
+CRON_MARKER = "adpost_check.py"
+CRON_SCHEDULE = "20 9 * * *"
+
+
+def _is_adpost_mail_line(line: str) -> bool:
+    """이 스크립트의 --mail cron 줄인지 (따옴표로 감싸진 경로·card_sms_check 줄과 구분)."""
+    return CRON_MARKER in line and "--mail" in line
+
+
+def _load_mail_module():
+    """같은 폴더의 card_sms_check.py (메일 설정·SMTP 발송 공용 모듈)를 불러옵니다."""
+    here = str(HERE)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import card_sms_check  # noqa: PLC0415
+    return card_sms_check
+
+
+def _now_kst(now: dt.datetime | None = None) -> dt.datetime:
+    now = now or dt.datetime.now(KST)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def build_mail_subject(when: dt.datetime | None = None, login_expired: bool = False) -> str:
+    """메일 제목: [애드포스트] YYYY-MM-DD 수익 현황 (또는 로그인 세션 만료) — KST 날짜."""
+    date_text = _now_kst(when).strftime("%Y-%m-%d")
+    kind = MAIL_SUBJECT_EXPIRED if login_expired else MAIL_SUBJECT_REVENUE
+    return f"{MAIL_SUBJECT_PREFIX} {date_text} {kind}"
+
+
+def build_mail_body(summary: str, when: dt.datetime | None = None) -> str:
+    """메일 본문: 화면에 출력하는 요약(format_summary)을 그대로 담습니다."""
+    stamp = _now_kst(when).strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "네이버 애드포스트 자동 수집 결과입니다.",
+        "",
+        (summary or "").strip(),
+        "",
+        "—",
+        f"맥북 adpost_check.py --mail 자동 발송 · {stamp} (KST)",
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_expired_mail_body(when: dt.datetime | None = None) -> str:
+    """로그인 세션 만료 안내 메일 본문."""
+    stamp = _now_kst(when).strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "네이버 애드포스트 로그인 세션이 만료되어 수익 현황을 수집하지 못했어요.",
+        "",
+        f"· 확인 시각: {stamp} (KST)",
+        "· 다시 로그인: 맥북 터미널에서  python3 login_once.py  실행 (네이버 '로그인 상태 유지' 체크)",
+        "· 다시 로그인되면 다음 실행(매일 09:20)부터 정상 수집됩니다.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def run_mail_job(
+    *,
+    headless: bool = False,
+    to_arg: str | None = None,
+    password: str | None = None,
+    password_path: pathlib.Path | str | None = None,
+    config_path: pathlib.Path | str | None = None,
+    now: dt.datetime | None = None,
+    log=None,
+    scraper=None,
+    send_func=None,
+) -> int:
+    """애드포스트를 조회해 결과를 Gmail로 보냅니다. 로그인 세션이 만료됐으면 만료 안내 메일을 보냅니다.
+
+    종료 코드: 0 정상 / 1 오류 / 2 세팅 필요(Gmail 앱 비밀번호 없음) / 3 로그인 세션 만료
+    """
+    mail = _load_mail_module()
+    emit = log or (lambda message: print(message, flush=True))
+    now = _now_kst(now)
+
+    sender, recipient = mail.resolve_mail_addresses(to_arg, mail.load_mail_config(config_path))
+    if password is None:
+        password = mail.load_app_password(password_path)
+    if not password:
+        emit("⚠️ Gmail 앱 비밀번호가 아직 없어요. 카드 문자 메일과 같은 비밀번호를 한 번만 저장해 주세요:")
+        emit("   python3 card_sms_check.py --setup-mail")
+        emit(f"   (저장할 파일: {pathlib.Path(mail.GMAIL_PW_FILE).expanduser()})")
+        return 2
+
+    collect = scraper or collect_summary
+    code, summary = collect(headless=headless, log=emit, now=now)
+
+    if code == 3:
+        subject = build_mail_subject(now, login_expired=True)
+        body = build_expired_mail_body(now)
+    elif code == 0:
+        subject = build_mail_subject(now)
+        body = build_mail_body(summary, now)
+    else:
+        emit(f"[오류] 애드포스트 조회에 실패해 메일을 보내지 않았어요 (종료 코드 {code}).")
+        return code
+
+    send = send_func or mail.send_mail
+    try:
+        send(subject, body, sender, recipient, password)
+    except (smtplib.SMTPException, OSError) as exc:
+        emit(f"⚠️ 애드포스트 메일 발송 실패: {exc.__class__.__name__}: {exc}")
+        return 1 if code == 0 else code
+    if code == 3:
+        emit(f"📧 로그인 세션 만료 안내를 보냈어요: {subject} → {recipient}")
+    else:
+        emit(f"📧 전송: {subject} → {recipient}")
+    return code
+
+
+def _quote_single(text: object) -> str:
+    return "'" + str(text).replace("'", "'\"'\"'") + "'"
+
+
+def build_mail_cron_line(script_dir: pathlib.Path | str, python_exe: str) -> str:
+    """매일 09:20 --mail 실행 crontab 한 줄."""
+    base = pathlib.Path(script_dir)
+    return (
+        f"{CRON_SCHEDULE} cd {_quote_single(base)} && {_quote_single(python_exe)} "
+        f"{_quote_single(base / 'adpost_check.py')} --mail >> "
+        f"{_quote_single(base / 'logs' / 'adpost_mail.log')} 2>&1"
+    )
+
+
+def merge_cron_lines(existing: str, new_line: str) -> str:
+    """기존 crontab 에서 adpost_check.py --mail 줄만 빼고 새 줄을 맨 뒤에 넣습니다(다른 줄은 그대로)."""
+    kept: list[str] = []
+    for line in (existing or "").splitlines():
+        if not line.strip():
+            continue
+        if _is_adpost_mail_line(line):
+            continue
+        kept.append(line)
+    kept.append(new_line)
+    return "\n".join(kept) + "\n"
+
+
+def install_mail_cron(script_dir: pathlib.Path | str | None = None, python_exe: str | None = None) -> int:
+    """매일 09:20 --mail 을 실행하는 crontab 줄을 등록합니다(여러 번 실행해도 한 줄만).
+
+    기존 naver_click.py·card_sms_check.py 줄은 그대로 둡니다.
+    """
+    base_dir = pathlib.Path(script_dir) if script_dir is not None else HERE
+    python_exe = python_exe or sys.executable or "python3"
+    new_line = build_mail_cron_line(base_dir, python_exe)
+    try:
+        (base_dir / "logs").mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"⚠️ logs 폴더를 만들지 못했어요: {exc}")
         return 1
+    listed = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    if listed.returncode == 0:
+        current = listed.stdout or ""
+    else:
+        err = (listed.stderr or "").lower()
+        if "no crontab" in err:
+            current = ""
+        else:
+            print("⚠️ crontab 을 읽지 못했어요. (시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에서 터미널을 켜 주세요)")
+            if listed.stderr:
+                print(f"   ({listed.stderr.strip()})")
+            return 1
+    new_content = merge_cron_lines(current, new_line)
+    written = subprocess.run(["crontab", "-"], input=new_content, text=True, capture_output=True)
+    if written.returncode != 0:
+        print("⚠️ crontab 등록에 실패했어요. '전체 디스크 접근 권한'을 확인해 주세요.")
+        if written.stderr:
+            print(f"   ({written.stderr.strip()})")
+        return 1
+    print("등록 완료 — 매일 09:20 애드포스트 수익 현황을 메일로 보냅니다(기존 cron 줄은 그대로).")
+    print(f"  {new_line}")
+    print("")
+    print("지금 등록된 crontab:")
+    print(new_content.rstrip())
+    print("")
+    print(f"· 실행 기록: tail -f {base_dir / 'logs' / 'adpost_mail.log'}")
+    print("· 끄려면: crontab -e 에서 adpost_check.py --mail 줄을 지우고 저장")
     return 0
+
+
+# ------------------------------------------------------------
+# 실행
+# ------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="네이버 애드포스트 수익·노출·클릭 현황을 조회하고 메일로 보냅니다.",
+    )
+    parser.add_argument("--headless", action="store_true", help="창 없이 실행 (자동 실행이 창을 못 열 때)")
+    parser.add_argument("--mail", action="store_true", help="조회 결과를 Gmail로 발송 (매일 09:20 cron)")
+    parser.add_argument(
+        "--to",
+        default=None,
+        help="받는 사람 메일 주소 (기본: ~/.home_auto_gmail.json 또는 iloveshinji@gmail.com)",
+    )
+    parser.add_argument("--install-cron", action="store_true", help="매일 09:20 --mail 실행을 crontab에 등록")
+    args = parser.parse_args(argv)
+
+    if args.install_cron:
+        return install_mail_cron()
+
+    today = dt.date.today().isoformat()
+    log = make_logger(LOG_DIR / f"{today}.log")
+    log("=" * 56)
+    log(f"네이버 애드포스트 조회 시작 (headless={args.headless}{' · 메일 발송' if args.mail else ''})")
+
+    if args.mail:
+        try:
+            return run_mail_job(headless=args.headless, to_arg=args.to, log=log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[오류] 애드포스트 메일 처리 실패({exc.__class__.__name__}): {exc}")
+            return 1
+
+    code, summary = collect_summary(headless=args.headless, log=log, now=dt.datetime.now(KST))
+    if summary:
+        print("\n" + summary, flush=True)
+    log("=" * 56)
+    return code
 
 
 if __name__ == "__main__":

@@ -1411,6 +1411,446 @@ class CardSmsMailCronTest(unittest.TestCase):
         self.assertIn("전체 디스크 접근 권한", out.getvalue())
 
 
+# ------------------------------------------------------------
+# adpost_check.py — 애드포스트 수익 현황 자동 메일 발송 · 매일 09:20 cron
+# ※ 실제 잔액·수입이 아닌 테스트용 가짜 값만 사용합니다.
+# ------------------------------------------------------------
+ADPOST_DASHBOARD_SAMPLE = "\n".join(
+    [
+        "현재 잔액",
+        "3,043원",
+        "최근 지급액",
+        "30,000원",
+        "전환 가능 금액",
+        "0원",
+        "계정 상태",
+        "정상",
+        "등록미디어",
+        "1개",
+    ]
+)
+ADPOST_REPORT_SAMPLE = "\n".join(
+    [
+        "2026.12.12. ~ 2026.12.18.",
+        "날짜 노출수 클릭수 CTR 수입예정액",
+        "2026.12.17.(목) 300 4 1.3% 1,100",
+        "2026.12.18.(금) 318 5 1.6% 1,136",
+        "합계 618 9 1.5% 2,236",
+    ]
+)
+
+
+def adpost_sample_summary(when: dt.datetime) -> str:
+    return adpost_check.format_summary(
+        adpost_check.parse_dashboard(ADPOST_DASHBOARD_SAMPLE),
+        adpost_check.parse_report(ADPOST_REPORT_SAMPLE),
+        when=when,
+    )
+
+
+class AdpostMailTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 20, 9, 20, tzinfo=KST)
+    PW = "abcd efgh ijkl mnop"
+    PW_NORMALIZED = "abcdefghijklmnop"
+
+    def _paths(self, tmpdir: str) -> dict:
+        base = pathlib.Path(tmpdir)
+        return {
+            "password_path": base / ".home_auto_gmail_app_pw.txt",
+            "config_path": base / ".home_auto_gmail.json",
+            "log_dir": base / "logs",
+        }
+
+    def _fake_smtp(self, created: list):
+        class FakeSMTP:
+            def __init__(self, host, port, context=None, timeout=None):
+                self.host = host
+                self.port = port
+                self.context = context
+                self.timeout = timeout
+                self.logins = []
+                self.sent = []
+                created.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def login(self, user, password):
+                self.logins.append((user, password))
+
+            def send_message(self, message):
+                self.sent.append(message)
+
+        return FakeSMTP
+
+    def test_mail_sends_revenue_email_with_shared_config_and_smtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            created = []
+            out = []
+            summary = adpost_sample_summary(self.NOW)
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)):
+                code = adpost_check.run_mail_job(
+                    password_path=p["password_path"],
+                    config_path=p["config_path"],
+                    now=self.NOW,
+                    log=out.append,
+                    scraper=lambda **kwargs: (0, summary),
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 1)
+        server = created[0]
+        self.assertEqual((server.host, server.port), ("smtp.gmail.com", 465))
+        self.assertEqual(server.logins, [("iloveshinji@gmail.com", self.PW_NORMALIZED)])
+        self.assertEqual(len(server.sent), 1)
+        message = server.sent[0]
+        self.assertEqual(message["Subject"], "[애드포스트] 2026-12-20 수익 현황")
+        self.assertEqual(message["From"], "iloveshinji@gmail.com")
+        self.assertEqual(message["To"], "iloveshinji@gmail.com")
+        self.assertTrue(message["Date"])
+        body = message.get_content()
+        self.assertIn("현재 잔액: 3,043원", body)
+        self.assertIn("최근 지급액: 30,000원", body)
+        self.assertIn("전환 가능 금액: 0원", body)
+        self.assertIn("2026.12.17 (목): 노출 300 · 클릭 4 · CTR 1.3% · 수입예정 1,100원", body)
+        self.assertIn("2026.12.18 (금): 노출 318 · 클릭 5 · CTR 1.6% · 수입예정 1,136원", body)
+        self.assertIn("합계: 노출 618 · 클릭 9 · CTR 1.5% · 수입예정 2,236원", body)
+        # 조회 요약(format_summary)이 그대로 본문에 들어갑니다.
+        self.assertIn(summary.strip(), body)
+        self.assertTrue(
+            any("📧 전송: [애드포스트] 2026-12-20 수익 현황 → iloveshinji@gmail.com" in line for line in out)
+        )
+
+    def test_main_mail_flag_scrapes_and_sends_with_default_shared_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            created = []
+            calls = {}
+            summary = adpost_sample_summary(self.NOW)
+
+            def fake_collect(headless=False, log=None, now=None):
+                calls["headless"] = headless
+                calls["now"] = now
+                return 0, summary
+
+            with mock.patch.object(card_sms_check, "GMAIL_PW_FILE", p["password_path"]), \
+                    mock.patch.object(card_sms_check, "GMAIL_CONFIG_FILE", p["config_path"]), \
+                    mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)), \
+                    mock.patch.object(adpost_check, "LOG_DIR", p["log_dir"]), \
+                    mock.patch.object(adpost_check, "collect_summary", side_effect=fake_collect), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                code = adpost_check.main(["--mail"])
+            log_text = (p["log_dir"] / f"{dt.date.today().isoformat()}.log").read_text(encoding="utf-8")
+        self.assertEqual(code, 0)
+        self.assertFalse(calls["headless"])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(created[0].sent), 1)
+        today_kst = dt.datetime.now(adpost_check.KST).strftime("%Y-%m-%d")
+        self.assertEqual(created[0].sent[0]["Subject"], f"[애드포스트] {today_kst} 수익 현황")
+        self.assertIn("현재 잔액: 3,043원", created[0].sent[0].get_content())
+        self.assertIn("네이버 애드포스트 조회 시작", log_text)
+        self.assertIn("📧 전송: [애드포스트]", log_text)
+
+    def test_config_and_cli_to_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["config_path"].write_text(
+                json.dumps({"to": "config@example.com", "user": "me@gmail.com"}), encoding="utf-8"
+            )
+            sent = []
+            code = adpost_check.run_mail_job(
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=lambda message: None,
+                scraper=lambda **kwargs: (0, "SUMMARY"),
+                send_func=lambda *args: sent.append(args),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(sent[0][2], "me@gmail.com")
+            self.assertEqual(sent[0][3], "config@example.com")
+            sent.clear()
+            code = adpost_check.run_mail_job(
+                to_arg="cli@example.com",
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=lambda message: None,
+                scraper=lambda **kwargs: (0, "SUMMARY"),
+                send_func=lambda *args: sent.append(args),
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(sent[0][2], "me@gmail.com")
+        self.assertEqual(sent[0][3], "cli@example.com")
+
+    def test_login_expired_sends_expired_subject_and_still_returns_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            created = []
+            out = []
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)):
+                code = adpost_check.run_mail_job(
+                    password_path=p["password_path"],
+                    config_path=p["config_path"],
+                    now=self.NOW,
+                    log=out.append,
+                    scraper=lambda **kwargs: (3, ""),
+                )
+        self.assertEqual(code, 3)
+        self.assertEqual(len(created), 1)
+        message = created[0].sent[0]
+        self.assertEqual(message["Subject"], "[애드포스트] 2026-12-20 로그인 세션 만료")
+        body = message.get_content()
+        self.assertIn("로그인 세션이 만료", body)
+        self.assertIn("login_once.py", body)
+        self.assertTrue(any("로그인 세션 만료 안내를 보냈어요" in line for line in out))
+
+    def test_login_expired_send_failure_still_returns_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            out = []
+
+            def fail(*args):
+                raise smtplib.SMTPException("down")
+
+            code = adpost_check.run_mail_job(
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=out.append,
+                scraper=lambda **kwargs: (3, ""),
+                send_func=fail,
+            )
+        self.assertEqual(code, 3)
+        self.assertTrue(any("메일 발송 실패" in line for line in out))
+
+    def test_missing_app_password_returns_2_without_scraping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            scraper = mock.Mock()
+            out = []
+            code = adpost_check.run_mail_job(
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=out.append,
+                scraper=scraper,
+            )
+        self.assertEqual(code, 2)
+        scraper.assert_not_called()
+        text = "\n".join(out)
+        self.assertIn("Gmail 앱 비밀번호", text)
+        self.assertIn("card_sms_check.py --setup-mail", text)
+
+    def test_scrape_failure_does_not_send_mail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            sent = []
+            out = []
+            code = adpost_check.run_mail_job(
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=out.append,
+                scraper=lambda **kwargs: (1, "요약 일부"),
+                send_func=lambda *args: sent.append(args),
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(sent, [])
+        self.assertTrue(any("메일을 보내지 않았어요" in line for line in out))
+
+    def test_send_failure_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            out = []
+
+            def fail(*args):
+                raise smtplib.SMTPServerDisconnected("boom")
+
+            code = adpost_check.run_mail_job(
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=out.append,
+                scraper=lambda **kwargs: (0, "SUMMARY"),
+                send_func=fail,
+            )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("메일 발송 실패" in line for line in out))
+
+
+class AdpostMailFormatTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 20, 9, 20, tzinfo=KST)
+
+    def test_subject_uses_kst_date(self):
+        utc = dt.timezone.utc
+        # UTC 12/19 15:30 = KST 12/20 00:30
+        when = dt.datetime(2026, 12, 19, 15, 30, tzinfo=utc)
+        self.assertEqual(adpost_check.build_mail_subject(when), "[애드포스트] 2026-12-20 수익 현황")
+        self.assertEqual(
+            adpost_check.build_mail_subject(when, login_expired=True),
+            "[애드포스트] 2026-12-20 로그인 세션 만료",
+        )
+        # 시간대 없는 값은 KST 로 해석합니다.
+        self.assertEqual(
+            adpost_check.build_mail_subject(dt.datetime(2026, 12, 20, 9, 20)),
+            "[애드포스트] 2026-12-20 수익 현황",
+        )
+
+    def test_body_contains_exact_summary(self):
+        summary = adpost_sample_summary(self.NOW)
+        body = adpost_check.build_mail_body(summary, self.NOW)
+        self.assertIn("네이버 애드포스트 자동 수집 결과입니다.", body)
+        self.assertIn(summary.strip(), body)
+        self.assertIn("2026-12-20 09:20:00 (KST)", body)
+        self.assertTrue(body.endswith("\n"))
+
+    def test_expired_body_has_relogin_guide(self):
+        body = adpost_check.build_expired_mail_body(self.NOW)
+        self.assertIn("로그인 세션이 만료", body)
+        self.assertIn("python3 login_once.py", body)
+        self.assertIn("2026-12-20 09:20:00 (KST)", body)
+
+
+class AdpostMailCronTest(unittest.TestCase):
+    def test_build_cron_line(self):
+        line = adpost_check.build_mail_cron_line(
+            pathlib.Path("/Users/brian/Downloads/macbook-automation"), "/usr/bin/python3"
+        )
+        self.assertEqual(
+            line,
+            "20 9 * * * cd '/Users/brian/Downloads/macbook-automation' && '/usr/bin/python3' "
+            "'/Users/brian/Downloads/macbook-automation/adpost_check.py' --mail >> "
+            "'/Users/brian/Downloads/macbook-automation/logs/adpost_mail.log' 2>&1",
+        )
+
+    def test_merge_is_idempotent_and_keeps_naver_click_and_card_cron(self):
+        existing = "\n".join(
+            [
+                "15 8 * * * cd '/Users/brian/Downloads/macbook-automation' && /usr/bin/env python3 naver_click.py >> logs/cron.log 2>&1",
+                "* * * * * cd '/Users/brian/Downloads/macbook-automation' && '/usr/bin/python3' card_sms_check.py --mail >> logs/card_mail.log 2>&1",
+                "20 9 * * * cd '/old/path' && 'python3' '/old/path/adpost_check.py' --mail >> '/old/path/logs/adpost_mail.log' 2>&1",
+                "0 3 * * * /bin/echo other",
+            ]
+        )
+        new_line = adpost_check.build_mail_cron_line(
+            "/Users/brian/Downloads/macbook-automation", "/opt/homebrew/bin/python3"
+        )
+        merged = adpost_check.merge_cron_lines(existing, new_line)
+        lines = merged.strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("naver_click.py", lines[0])
+        self.assertIn("card_sms_check.py --mail", lines[1])
+        self.assertEqual(lines[2], "0 3 * * * /bin/echo other")
+        self.assertEqual(lines[3], new_line)
+        self.assertTrue(lines[3].startswith("20 9 * * *"))
+        self.assertNotIn("/old/path", merged)
+        # 다시 합쳐도 같은 결과(한 줄만)
+        self.assertEqual(adpost_check.merge_cron_lines(merged, new_line), merged)
+        # 기존 crontab 이 비어 있어도 한 줄
+        self.assertEqual(adpost_check.merge_cron_lines("", new_line), new_line + "\n")
+
+    def test_install_mail_cron_roundtrip_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            existing = "\n".join(
+                [
+                    "15 8 * * * cd '/x' && python3 naver_click.py >> logs/cron.log 2>&1",
+                    "* * * * * cd '/x' && python3 card_sms_check.py --mail >> logs/card_mail.log 2>&1",
+                ]
+            ) + "\n"
+            state = {"crontab": existing}
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd == ["crontab", "-l"]:
+                    return types.SimpleNamespace(returncode=0, stdout=state["crontab"], stderr="")
+                if cmd == ["crontab", "-"]:
+                    state["crontab"] = kwargs["input"]
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(cmd)
+
+            out = io.StringIO()
+            with mock.patch.object(adpost_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", out):
+                code1 = adpost_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+                code2 = adpost_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+            logs_made = (base / "logs").is_dir()
+        self.assertEqual(code1, 0)
+        self.assertEqual(code2, 0)
+        self.assertTrue(logs_made)
+        lines = state["crontab"].strip().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("naver_click.py", lines[0])
+        self.assertIn("card_sms_check.py --mail", lines[1])
+        self.assertTrue(lines[2].startswith("20 9 * * * cd '"))
+        self.assertIn(f"'{base}'", lines[2])
+        self.assertIn(
+            f"'/usr/bin/python3' '{base / 'adpost_check.py'}' --mail >> "
+            f"'{base / 'logs' / 'adpost_mail.log'}' 2>&1",
+            lines[2],
+        )
+        self.assertEqual(calls[0][0], ["crontab", "-l"])
+        self.assertIn("등록 완료", out.getvalue())
+
+    def test_install_mail_cron_when_no_crontab_yet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            state = {"crontab": None}
+
+            def fake_run(cmd, **kwargs):
+                if cmd == ["crontab", "-l"]:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="crontab: no crontab for brian")
+                if cmd == ["crontab", "-"]:
+                    state["crontab"] = kwargs["input"]
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(cmd)
+
+            with mock.patch.object(adpost_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                code = adpost_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+        self.assertEqual(code, 0)
+        lines = state["crontab"].strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("20 9 * * *", lines[0])
+        self.assertIn("adpost_check.py' --mail", lines[0])
+
+    def test_install_mail_cron_reports_permission_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+
+            def fake_run(cmd, **kwargs):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="crontab: operation not permitted")
+
+            out = io.StringIO()
+            with mock.patch.object(adpost_check.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stdout", out):
+                code = adpost_check.install_mail_cron(script_dir=base, python_exe="/usr/bin/python3")
+        self.assertEqual(code, 1)
+        self.assertIn("전체 디스크 접근 권한", out.getvalue())
+
+    def test_main_install_cron_flag_does_not_scrape(self):
+        with mock.patch.object(adpost_check, "install_mail_cron", return_value=0) as install, \
+                mock.patch.object(adpost_check, "collect_summary") as collect, \
+                mock.patch.object(adpost_check, "run_mail_job") as mail_job:
+            code = adpost_check.main(["--install-cron"])
+        self.assertEqual(code, 0)
+        install.assert_called_once_with()
+        collect.assert_not_called()
+        mail_job.assert_not_called()
+
+
 class TelegramCardCommandTest(unittest.TestCase):
     def test_card_command_registered(self):
         entry = telegram_bot.SCRIPTS.get("card")
