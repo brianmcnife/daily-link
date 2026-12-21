@@ -1,6 +1,22 @@
 {
-  "updated_at": "2026-12-19",
+  "updated_at": "2026-12-21",
   "title": "미리캔버스 디자인허브 '제출 예정' 업로드 대기 목록",
   "note": "아직 디자인허브에 올리지 않은 PNG 요소만 적습니다. 맥북의 designhub_upload.py 가 이 목록을 읽어 '제출 예정'에 업로드합니다.",
-  "files": []
+  "files": [
+    {
+      "name": "newyear-calendar.png",
+      "title": "2027 신년 황금 달력 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/newyear-calendar.png"
+    },
+    {
+      "name": "latte-cup.png",
+      "title": "따뜻한 하트 라떼아트 커피잔 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/latte-cup.png"
+    },
+    {
+      "name": "four-leaf-clover.png",
+      "title": "행운의 네잎클로버 3D 아이콘",
+      "url": "https://raw.githubusercontent.com/brianmcnife/daily-link/main/designhub/four-leaf-clover.png"
+    }
+  ]
 }
