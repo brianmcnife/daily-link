@@ -12,6 +12,8 @@
 #    python3 naver_click.py --headless      # 창 없이 실행 (자동 실행이 창을 못 열 때)
 #    python3 naver_click.py --seconds 5     # 링크당 체류 시간 변경
 #    python3 naver_click.py --urls 다른파일.txt
+#    python3 naver_click.py --notify        # 끝나면 텔레그램으로 결과 요약 전송
+#    python3 naver_click.py --install-cron  # 매일 08:15 자동 실행(--notify 포함) 등록
 #
 #  urls_source.txt 에 목록 주소(예: GitHub Gist raw 주소)를 적어 두면
 #  실행할 때마다 그 주소에서 최신 링크 목록을 받아 옵니다. (urls.txt 는 예비용)
@@ -27,8 +29,11 @@ import os
 import pathlib
 import random
 import re
+import shlex
+import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -508,6 +513,70 @@ def open_context(p, *, headless: bool, args: list[str] | None = None, log=None, 
     return launch_context(p, headless=headless, args=args, **extra)
 
 
+def send_telegram_notify(text: str, log=None) -> bool:
+    """bot_token.txt + allowed_chat_id.txt 가 있으면 텔레그램으로 결과 요약을 보냅니다."""
+    token_file = HERE / "bot_token.txt"
+    chat_file = HERE / "allowed_chat_id.txt"
+    if not token_file.exists() or not chat_file.exists():
+        if log is not None:
+            log("[텔레그램] bot_token.txt 또는 allowed_chat_id.txt 가 없어 알림을 건너뛰어요.")
+        return False
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+        chat_id = chat_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        if log is not None:
+            log(f"[텔레그램] 설정 파일을 읽지 못했어요 ({exc.__class__.__name__})")
+        return False
+    if not token or not chat_id:
+        if log is not None:
+            log("[텔레그램] 토큰 또는 chat_id 가 비어 있어 알림을 건너뛰어요.")
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:3900]}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ok = 200 <= resp.status < 300
+        if log is not None:
+            log("[텔레그램] 결과 알림 전송 완료" if ok else f"[텔레그램] 전송 실패 (HTTP {resp.status})")
+        return ok
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if log is not None:
+            log(f"[텔레그램] 전송 실패 ({exc.__class__.__name__})")
+        return False
+
+
+def install_cron(schedule: str = "15 8 * * *", notify: bool = True) -> int:
+    """기존 crontab 을 유지하면서 naver_click.py 매일 자동 실행(--notify 포함)을 등록합니다."""
+    fields = schedule.split()
+    if len(fields) != 5:
+        print(f"[중단] cron 시간 형식이 잘못됐어요: {schedule!r} (예: '15 8 * * *')", file=sys.stderr)
+        return 1
+    py_bin = str(VENV_PY) if VENV_PY.exists() else sys.executable
+    log_dir = HERE / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    notify_arg = " --notify" if notify else ""
+    new_line = (
+        f"{schedule} cd {shlex.quote(str(HERE))} && "
+        f"{shlex.quote(py_bin)} naver_click.py{notify_arg} >> logs/cron.log 2>&1"
+    )
+    res = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
+    current = res.stdout if res.returncode == 0 else ""
+    kept = [line for line in current.splitlines() if line.strip() and "naver_click.py" not in line]
+    kept.append(new_line)
+    updated = "\n".join(kept) + "\n"
+    put = subprocess.run(["crontab", "-"], input=updated, capture_output=True, text=True, check=False)
+    if put.returncode != 0:
+        print(f"[중단] crontab 등록 실패: {put.stderr.strip()}", file=sys.stderr)
+        return 1
+    print("✅ 매일 자동 실행 등록 완료 (--notify 포함)")
+    print(f"  {new_line}")
+    print("\n현재 crontab:")
+    print(updated, end="")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="적립 링크를 순서대로 열어 3초씩 머뭅니다.")
     parser.add_argument("--urls", default=str(HERE / "urls.txt"), help="링크 목록 파일 (기본: urls.txt)")
@@ -515,10 +584,20 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=3.0, help="링크당 체류 시간(초), 기본 3")
     parser.add_argument("--headless", action="store_true", help="창 없이 실행 (자동 실행이 창을 못 열 때)")
     parser.add_argument("--limit", type=int, default=0, help="앞에서 몇 개만 처리 (0=전부)")
+    parser.add_argument("--notify", action="store_true", help="끝나면 텔레그램으로 결과 요약 전송")
+    parser.add_argument("--install-cron", action="store_true", help="매일 자동 실행(기본 08:15, --notify 포함) crontab 등록")
+    parser.add_argument("--schedule", default="15 8 * * *", help="--install-cron 용 시간 (기본: '15 8 * * *')")
     args = parser.parse_args()
+
+    if args.install_cron:
+        return install_cron(args.schedule, notify=True)
 
     today = dt.date.today().isoformat()
     log = make_logger(HERE / "logs" / f"{today}.log")
+
+    def notify(msg: str) -> None:
+        if args.notify:
+            send_telegram_notify(msg, log=log)
 
     log("=" * 56)
     log(f"적립 링크 실행 시작 (headless={args.headless}, 체류 {args.seconds:.0f}초)")
@@ -526,22 +605,26 @@ def main() -> int:
     text, origin = load_url_text(pathlib.Path(args.urls), pathlib.Path(args.source), log)
     if not text:
         log(f"[중단] 링크 목록 파일이 없어요: {args.urls}")
+        notify(f"⚠️ 자동 /click 중단 ({today})\n링크 목록 파일이 없어요: {args.urls}")
         return 1
     urls = parse_urls(text)
     if args.limit and args.limit > 0:
         urls = urls[: args.limit]
     if not urls:
         log(f"[중단] {origin} 안에 실행할 링크가 없어요.")
+        notify(f"⚠️ 자동 /click 중단 ({today})\n실행할 링크가 없어요.")
         return 1
 
     log(f"[목록] {origin} · 링크 {len(urls)}개")
 
     if not PROFILE_DIR.exists():
         log(f"[중단] 로그인 프로필이 없어요({PROFILE_DIR}). 먼저 'python3 login_once.py' 를 실행해 주세요.")
+        notify(f"⚠️ 자동 /click 중단 ({today})\n로그인 프로필이 없어요. login_once.py 를 먼저 실행해 주세요.")
         return 1
 
     ok = 0
     failed = 0
+    failed_items: list[str] = []
     login_expired = 0
     started = time.time()
 
@@ -587,6 +670,7 @@ def main() -> int:
                         log(f"{label} OK({status}) {args.seconds:g}초 체류 — {page.url[:90]}")
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
+                    failed_items.append(f"[{idx}] {exc.__class__.__name__}: {url[:60]}")
                     log(f"{label} 실패({exc.__class__.__name__}) — {url}")
                 time.sleep(args.seconds + random.uniform(0.2, 1.2))
 
@@ -616,11 +700,27 @@ def main() -> int:
         log(f"[오류] 브라우저 실행 실패({exc.__class__.__name__}): {exc}")
         if not args.headless:
             log("       창을 못 여는 환경이면 --headless 를 붙여 다시 실행해 보세요.")
+        notify(f"❌ 자동 /click 오류 ({today})\n브라우저 실행 실패: {exc.__class__.__name__}")
         return 1
 
     elapsed = time.time() - started
     log(f"완료: 성공 {ok} · 실패 {failed} · 로그인만료 {login_expired} · {elapsed:.0f}초")
     log("=" * 56)
+    if login_expired:
+        head = "⚠️ 자동 /click 완료 (로그인 만료)"
+    elif failed:
+        head = "✅ 자동 /click 완료 (일부 실패)"
+    else:
+        head = "✅ 자동 /click 완료"
+    summary = (
+        f"{head} ({today} {dt.datetime.now().strftime('%H:%M')})\n"
+        f"성공 {ok} · 실패 {failed} · 로그인만료 {login_expired} · {elapsed:.0f}초"
+    )
+    if failed_items:
+        summary += "\n\n실패 항목:\n" + "\n".join(failed_items[:5])
+    if login_expired:
+        summary += "\n\n※ 네이버 세션이 만료됐어요. start_chrome.sh 창에서 다시 로그인해 주세요."
+    notify(summary)
     if login_expired:
         return 3
     return 0
