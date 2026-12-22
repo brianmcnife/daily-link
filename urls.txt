@@ -1,27 +1,31 @@
-# 2026-12-22 네이버페이 일일 클릭·방문 적립 링크 (최대 91원 + 랜덤)
-# ※ 원격 브라우저 차단으로 로그인·선착순 미검증
-
-# 네이버 캘린더 5원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026120107_2612_1222
+# 2026-12-23 네이버페이 일일 클릭·체류 적립 링크 (무료·개인정보/마케팅 동의 제외)
 # Npay 혜택 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261222
-# Npay 주택담보대출 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_loan_house_261222
-# Npay 해외QR결제 일본 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_global_japan_261222
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261223
+# Npay 보험 상담 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_advice_261223
+# Npay 머니카드 Y 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_moneycardY_261223
+# 네이버 운세 1원 (자정 초기화)
+https://ofw.adison.co/u/naverpay/ads/730013
+# SK Telecom T 로밍 12원 (자정 초기화, 마감 빠름)
+https://ofw.adison.co/u/naverpay/ads/1284617
 # 모두투어 12원 (08시 오픈)
 https://ofw.adison.co/u/naverpay/ads/1287751
-# 제주항공 12원 (08시 오픈, 모바일)
-https://ofw.adison.co/u/naverpay/ads/889076
-# SK Telecom T로밍 12원
-https://ofw.adison.co/u/naverpay/ads/1284617
-# 네이버 운세 1원
-https://ofw.adison.co/u/naverpay/ads/730013
-# 쇼핑라이브 예고 적립 24원
+# 가장 빠른 즉시적립 혜택 보기 1원 (10시 초기화)
+https://ofw.adison.co/u/naverpay/ads/67823
+# 쇼핑라이브 예고 적립 9건 (1원씩)
 https://external-token.pay.naver.com/entry/pincrux?gd=ab8e18ef4ebebeddc0b3152ce9c9006e14fc05242e3fc9ce32246ea6a9543074
+# 포인트뽑기 토스트 적립 3원 (모바일)
+https://home.pay.naver.com/?from=pay_main
 # 결제홈 스크롤 15초 10원 (월 5회)
 https://new-m.pay.naver.com/historybenefit/home
-# 마이카 방문 최대 12원
+# 클릭 미션 (초록 버튼 3~6곳)
+https://point.pay.naver.com/pc/main?category=quickreward
+# 마이카 방문 혜택 (최대 12원)
 https://mycar.naver.com/?from=push1
 # 보험 방문 랜덤 포인트
 https://insurance.pay.naver.com/?inflow=point_category
+# 연금 혜택 확인 20원 (주 1회 리셋)
+https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
+# 브랜드뽑기 후 결제하러 가기 10원 (14시 오픈)
+https://campaign2.naver.com/npay/branddraw/?from=pointtab
