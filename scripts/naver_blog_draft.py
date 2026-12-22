@@ -647,23 +647,43 @@ def fill_title(frame, page, title: str, log) -> None:
     log(f"[제목] 입력 완료 ({len(title)}자)")
 
 
+def _is_inside_title(el) -> bool:
+    """요소가 스마트에디터 제목 영역(.se-documentTitle / .se-title-text 등) 안에 있는지 확인합니다."""
+    try:
+        return bool(
+            el.evaluate(
+                "node => !!node.closest('.se-documentTitle, .se-title-text, .se-document-title, [class*=\"documentTitle\"]')"
+            )
+        )
+    except Exception:
+        return False
+
+
 def fill_body(frame, page, body: str, log) -> None:
     target = None
-    try:
-        loc = frame.locator(".se-text-paragraph")
-        for i in range(min(loc.count(), 10)):
-            el = loc.nth(i)
-            if el.is_visible():
-                target = el
-                break
-    except Exception:
-        pass
+    # 1) 스마트에디터 ONE 본문 컴포넌트(.se-component.se-text) 안의 문단을 우선 찾습니다.
+    for selector in (
+        ".se-component.se-text .se-text-paragraph",
+        ".se-section-text .se-text-paragraph",
+        ".se-text-paragraph",
+    ):
+        try:
+            loc = frame.locator(selector)
+            for i in range(min(loc.count(), 15)):
+                el = loc.nth(i)
+                if el.is_visible() and not _is_inside_title(el):
+                    target = el
+                    break
+        except Exception:
+            pass
+        if target is not None:
+            break
     if target is None:
         try:
             loc = frame.locator('[contenteditable="true"]')
-            for i in range(min(loc.count(), 10)):
+            for i in range(min(loc.count(), 15)):
                 el = loc.nth(i)
-                if el.is_visible():
+                if el.is_visible() and not _is_inside_title(el):
                     cls = (el.get_attribute("class") or "")
                     if "title" not in cls.lower():
                         target = el
@@ -675,9 +695,8 @@ def fill_body(frame, page, body: str, log) -> None:
 
     target.click()
     page.wait_for_timeout(400)
-    page.keyboard.press(SELECT_ALL)
-    page.keyboard.press("Backspace")
-    page.wait_for_timeout(200)
+    # 빈 새 글에 바로 입력하도록 제목이 날아가지 않게 전체 선택(Meta+a) 없이 커서만 둡니다.
+    page.wait_for_timeout(150)
 
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     while lines and not lines[-1].strip():
