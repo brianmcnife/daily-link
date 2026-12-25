@@ -1,17 +1,15 @@
-# 2026-12-25 네이버페이 클릭/체류 무료 적립 링크 (개인정보·결제·마케팅 동의 제외)
-# 출처: 다모앙(84839)·루리웹(110184)·더쿠(4443788417) 2026-12-25 교차 확인
-# 삼성화재 15원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122501_2612_1439
-# 도깨비의 세계 15원 (전일 미수령 시)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122401_2612_1038
-# Npay 스타벅스 QR 결제 퀴즈 2원 (전일 미수령 시)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=snc_20261223_qrevent_1400
+# 2026-12-26 네이버페이 클릭/체류 무료 적립 링크 (개인정보·결제·마케팅 동의 제외)
+# 출처: 야돌이닷컴(3000)·루리웹(110202)·신중 2026-12-26 교차 확인
+# KB손해보험 15원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122601_2612_0959
+# 아우디 10원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_car_261226_1756
+# Npay 스타벅스 결제 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_starbucks_261226
 # Npay 혜택 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261225
-# Npay 삼성페이 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_spay_261225
-# Npay 주택담보대출 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_loan_house_261225
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261226
+# Npay 인기보험 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_popular_insur_261226
 # 네이버 운세 1원 (매일)
 https://ofw.adison.co/u/naverpay/ads/730013
 # SK Telecom T 로밍 12원 (자정 오픈, 선착순)
@@ -20,19 +18,21 @@ https://ofw.adison.co/u/naverpay/ads/1284617
 https://ofw.adison.co/u/naverpay/ads/1287751
 # 가장 빠른 즉시적립 혜택 보기 1원 (10시 오픈)
 https://ofw.adison.co/u/naverpay/ads/67823
-# 쇼핑라이브 예고 적립 2~3원
+# 쇼핑라이브 예고 적립 1원+α
 https://external-token.pay.naver.com/entry/pincrux?gd=ab8e18ef4ebebeddc0b3152ce9c9006e14fc05242e3fc9ce32246ea6a9543074
-# 포인트뽑기 토스트 적립 3원
+# 포인트뽑기 토스트 적립 1원+α
 https://home.pay.naver.com/?from=pay_main
 # 결제홈 스크롤 15초 10원 (월 5회)
 https://new-m.pay.naver.com/historybenefit/home
-# 클릭 미션 랜덤 포인트 (초록색 버튼)
+# 즉시 적립 혜택보고 (선착순)
+https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=16&pageKey=quickreward
+# 오늘의 미션 클릭 5원+α
 https://point.pay.naver.com/pc/main?category=quickreward
-# 마이카 방문 최대 12원
-https://mycar.naver.com/?from=infoPush
-# 보험 방문 랜덤 포인트
+# 보험 클릭하고 포인트 받기 3원+α
 https://insurance.pay.naver.com/?inflow=point_category
-# 연금 혜택 확인 20원 (주 1회 리셋)
-https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
+# 마이카 방문 랜덤 4원+α
+https://mycar.naver.com/?from=infoPush
 # 브랜드뽑기 10원 (14시 오픈)
 https://campaign2.naver.com/npay/branddraw/?from=pointtab
+# 연금 혜택 확인 20원 (주 1회 리셋)
+https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
