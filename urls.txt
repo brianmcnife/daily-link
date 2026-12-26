@@ -1,21 +1,19 @@
-# 2026-12-26 네이버페이 클릭/체류 무료 적립 링크 (개인정보·결제·마케팅 동의 제외)
-# 출처: 야돌이닷컴(3000)·루리웹(110202)·신중 2026-12-26 교차 확인
-# KB손해보험 15원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122601_2612_0959
-# 아우디 10원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_car_261226_1756
-# Npay 스타벅스 결제 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_starbucks_261226
+# 2026-12-27 네이버페이 클릭/체류 무료 적립 링크 (개인정보·결제·마케팅 동의 제외)
+# 출처: 야돌이닷컴(3001)·루리웹(110211)·다모앙(84898)·더쿠(4444843575) 2026-12-27 교차 확인
+# Npay 이벤트 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_event_1227
+# Npay 해외여행 페이백 1원
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_overseastrip_261227
 # Npay 혜택 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261226
-# Npay 인기보험 1원
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_popular_insur_261226
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261227
+# KB손해보험 15원 (전일 등록·유효 시 적립)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026122601_2612_0959
+# 아우디 10원 (전일 등록·유효 시 적립)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_car_261226_1756
 # 네이버 운세 1원 (매일)
 https://ofw.adison.co/u/naverpay/ads/730013
 # SK Telecom T 로밍 12원 (자정 오픈, 선착순)
 https://ofw.adison.co/u/naverpay/ads/1284617
-# 모두투어 12원 (08시 오픈, 선착순)
-https://ofw.adison.co/u/naverpay/ads/1287751
 # 가장 빠른 즉시적립 혜택 보기 1원 (10시 오픈)
 https://ofw.adison.co/u/naverpay/ads/67823
 # 쇼핑라이브 예고 적립 1원+α
