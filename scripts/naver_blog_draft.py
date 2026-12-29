@@ -97,12 +97,60 @@ def make_logger(log_path: pathlib.Path):
 
 
 # ------------------------------------------------------------
-# 원격 파일 읽기
+# 원격 파일 읽기 (GitHub Fastly CDN 캐시 우회)
 # ------------------------------------------------------------
-def fetch_bytes(url: str, timeout: int = 30) -> bytes:
+GH_REPO = "brianmcnife/daily-link"
+GH_BRANCH = "main"
+GH_API_COMMIT_URL = f"https://api.github.com/repos/{GH_REPO}/commits/{GH_BRANCH}"
+NO_CACHE_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+
+def add_cache_buster(url: str, ts: float | None = None) -> str:
+    """http(s) 주소에 ?t=<unix_ts> (이미 ?가 있으면 &t=) 꼬리표를 붙입니다.
+
+    raw.githubusercontent.com 앞단(Fastly CDN)은 같은 주소를 몇 분씩 캐시해서,
+    방금 바꾼 draft.json 대신 직전 초안이 내려와 임시저장이 중복되는 일이 있었어요.
+    매번 다른 t 값을 붙이면 엣지 캐시를 비켜 가 원본에서 바로 받습니다.
+    """
+    if not url.startswith(("http://", "https://")):
+        return url
+    parts = urllib.parse.urlsplit(url)
+    params = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != "t"]
+    params.append(("t", str(int(time.time() if ts is None else ts))))
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(params), parts.fragment)
+    )
+
+
+def pin_url_to_commit(url: str, sha: str | None) -> str:
+    """raw.githubusercontent.com/.../daily-link/main/... 의 main 을 커밋 해시로 바꿉니다.
+
+    커밋 해시가 박힌 주소는 내용이 바뀌지 않으므로 CDN 이 옛 초안을 돌려줄 수 없어요.
+    """
+    if not sha or not url.startswith(RAW_BASE):
+        return url
+    return f"https://raw.githubusercontent.com/{GH_REPO}/{sha}/" + url[len(RAW_BASE):]
+
+
+def resolve_head_sha(timeout: int = 10) -> str:
+    """GitHub API 로 main 브랜치의 현재 HEAD 커밋 해시(40자리)를 읽습니다. 실패하면 ''."""
     request = urllib.request.Request(
-        url,
-        headers={"User-Agent": UA, "Cache-Control": "no-cache"},
+        add_cache_buster(GH_API_COMMIT_URL),
+        headers={"User-Agent": UA, "Accept": "application/vnd.github.sha", **NO_CACHE_HEADERS},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            sha = response.read().decode("utf-8", "replace").strip().lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def fetch_bytes(url: str, timeout: int = 30, cache_bust: bool = True) -> bytes:
+    target = add_cache_buster(url) if cache_bust else url
+    request = urllib.request.Request(
+        target,
+        headers={"User-Agent": UA, **NO_CACHE_HEADERS},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
@@ -119,11 +167,19 @@ def download_to(url: str, dest: pathlib.Path) -> int:
     return len(data)
 
 
-def load_draft(source: str) -> tuple[dict, str]:
-    """draft.json 을 읽어 (딕셔너리, 기준 주소) 를 돌려줍니다."""
+def load_draft(source: str, sha: str | None = None) -> tuple[dict, str]:
+    """draft.json 을 읽어 (딕셔너리, 기준 주소) 를 돌려줍니다.
+
+    인터넷 주소면 CDN 캐시를 피해 받습니다: 커밋 해시(sha)가 있으면 주소의 main 을
+    그 해시로 고정하고, 항상 t=<unix_ts> 꼬리표와 no-cache 헤더를 붙입니다.
+    sha=None 이면 여기서 HEAD 해시를 직접 조회하고, '' 이면 조회하지 않습니다.
+    """
     if source.startswith(("http://", "https://")):
-        raw = fetch_bytes(source).decode("utf-8-sig", "replace")
-        return json.loads(raw), source
+        if sha is None and source.startswith(RAW_BASE):
+            sha = resolve_head_sha()
+        target = pin_url_to_commit(source, sha) if sha else source
+        raw = fetch_bytes(target).decode("utf-8-sig", "replace")
+        return json.loads(raw), target
     path = pathlib.Path(source).expanduser()
     return json.loads(path.read_text(encoding="utf-8-sig")), path.as_uri()
 
@@ -1214,9 +1270,16 @@ def main() -> int:
     log(f"네이버 블로그 임시저장 시작 (headless={args.headless})")
     log(f"[초안] {args.draft}")
 
-    # 1) draft.json 받기
+    # 1) draft.json 받기 — GitHub Fastly CDN 캐시를 비켜 갑니다.
+    #    커밋 해시로 주소를 고정하고 + t=<unix_ts> 꼬리표 + no-cache 헤더.
+    remote_draft = str(args.draft).startswith(RAW_BASE)
+    sha = resolve_head_sha() if remote_draft else ""
+    if sha:
+        log(f"[초안] GitHub main 최신 커밋 {sha[:7]} 기준으로 받아요 (캐시 우회)")
+    elif remote_draft:
+        log("[초안] 커밋 해시 조회 실패 → t= 꼬리표만 붙여 캐시를 피해 받아요")
     try:
-        draft, draft_url = load_draft(args.draft)
+        draft, draft_url = load_draft(args.draft, sha=sha)
     except Exception as exc:  # noqa: BLE001
         log(f"[중단] draft.json 을 불러오지 못했어요 ({exc.__class__.__name__}): {exc}")
         return 1
@@ -1232,6 +1295,9 @@ def main() -> int:
         log("[중단] draft.json 에 title 또는 body 가 비어 있어요.")
         return 1
     log(f"[초안] 제목: {title[:80]}")
+    updated_at = str(draft.get("updated_at") or "").strip()
+    if updated_at:
+        log(f"[초안] updated_at: {updated_at}")
     log(f"[초안] 본문 {len(body)}자 · 태그 {len(tags)}개 · 이미지 {len(images)}개")
 
     # 2) 이미지 내려받기
@@ -1240,7 +1306,10 @@ def main() -> int:
         for im in images:
             dest = CACHE_DIR / im["name"]
             try:
-                size = download_to(im["url"], dest)
+                # 상대 주소 → 기준 주소는 이미 커밋 해시로 고정돼 있고, draft.json 에
+                # 절대 주소로 적힌 이미지도 같은 커밋 해시로 고정해 옛 이미지를 막습니다.
+                url = pin_url_to_commit(im["url"], sha)
+                size = download_to(url, dest)
                 image_paths.append(dest)
                 log(f"[내려받기] {im['name']} ({size / 1024:.0f} KB)")
             except Exception as exc:  # noqa: BLE001

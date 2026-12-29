@@ -3401,5 +3401,170 @@ class NaverClickCronTest(unittest.TestCase):
         pw.assert_not_called()
 
 
+
+# ------------------------------------------------------------
+# naver_blog_draft.py — GitHub Fastly CDN 캐시 방지
+# ------------------------------------------------------------
+class _FakeHttpResponse:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+class NaverBlogDraftCacheBustTest(unittest.TestCase):
+    SHA = "c55d90f6b5b0dd50f87c0b1d87cf36c83181d6bd"
+    DRAFT = {
+        "updated_at": "2026-12-29",
+        "title": "엽닭 임시저장",
+        "body": "본문",
+        "tags": ["엽닭"],
+        "images": [{"name": "01-main.jpg"}],
+    }
+
+    def test_add_cache_buster_uses_t_query_param(self):
+        url = "https://raw.githubusercontent.com/brianmcnife/daily-link/main/naver-blog/draft.json"
+        self.assertEqual(
+            naver_blog_draft.add_cache_buster(url, ts=1700000000),
+            url + "?t=1700000000",
+        )
+        # 이미 ?가 있으면 &t= 로 이어 붙입니다.
+        self.assertEqual(
+            naver_blog_draft.add_cache_buster(url + "?ref=x", ts=1700000000),
+            url + "?ref=x&t=1700000000",
+        )
+        # 기존 t 값은 하나만 남깁니다.
+        self.assertEqual(
+            naver_blog_draft.add_cache_buster(url + "?t=1", ts=1700000000),
+            url + "?t=1700000000",
+        )
+        # 로컬 경로는 건드리지 않습니다.
+        self.assertEqual(naver_blog_draft.add_cache_buster("/tmp/draft.json", ts=1), "/tmp/draft.json")
+
+    def test_add_cache_buster_defaults_to_now(self):
+        now = 1767000000.9
+        with mock.patch.object(naver_blog_draft.time, "time", return_value=now):
+            got = naver_blog_draft.add_cache_buster("https://example.com/a.json")
+        self.assertEqual(got, "https://example.com/a.json?t=1767000000")
+
+    def test_pin_url_to_commit_rewrites_only_repo_main_urls(self):
+        main_url = naver_blog_draft.RAW_BASE + "naver-blog/draft.json"
+        self.assertEqual(
+            naver_blog_draft.pin_url_to_commit(main_url, self.SHA),
+            f"https://raw.githubusercontent.com/brianmcnife/daily-link/{self.SHA}/naver-blog/draft.json",
+        )
+        other = "https://example.com/main/naver-blog/draft.json"
+        self.assertEqual(naver_blog_draft.pin_url_to_commit(other, self.SHA), other)
+        self.assertEqual(naver_blog_draft.pin_url_to_commit(main_url, ""), main_url)
+
+    def test_resolve_head_sha_reads_api_and_sends_no_cache_headers(self):
+        seen = {}
+
+        def fake_urlopen(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["headers"] = request.headers
+            return _FakeHttpResponse((self.SHA + "\n").encode())
+
+        with mock.patch.object(naver_blog_draft.urllib.request, "urlopen", side_effect=fake_urlopen):
+            sha = naver_blog_draft.resolve_head_sha()
+        self.assertEqual(sha, self.SHA)
+        self.assertTrue(seen["url"].startswith(naver_blog_draft.GH_API_COMMIT_URL + "?t="))
+        self.assertEqual(seen["headers"].get("Cache-control"), "no-cache")
+        self.assertEqual(seen["headers"].get("Pragma"), "no-cache")
+
+    def test_resolve_head_sha_returns_empty_on_error_or_bad_answer(self):
+        with mock.patch.object(naver_blog_draft.urllib.request, "urlopen", side_effect=OSError("offline")):
+            self.assertEqual(naver_blog_draft.resolve_head_sha(), "")
+        with mock.patch.object(
+            naver_blog_draft.urllib.request,
+            "urlopen",
+            return_value=_FakeHttpResponse(b"not-a-sha"),
+        ):
+            self.assertEqual(naver_blog_draft.resolve_head_sha(), "")
+
+    def test_load_draft_remote_pins_commit_sha_and_busts_cache(self):
+        seen = []
+        payload = json.dumps(self.DRAFT).encode("utf-8")
+
+        def fake_urlopen(request, timeout=None):
+            seen.append(request)
+            return _FakeHttpResponse(payload)
+
+        with mock.patch.object(naver_blog_draft.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(naver_blog_draft, "resolve_head_sha", return_value=self.SHA):
+            draft, base = naver_blog_draft.load_draft(naver_blog_draft.DRAFT_URL)
+        self.assertEqual(draft["title"], self.DRAFT["title"])
+        self.assertEqual(
+            base,
+            f"https://raw.githubusercontent.com/brianmcnife/daily-link/{self.SHA}/naver-blog/draft.json",
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].full_url, base + "?t=" + seen[0].full_url.rsplit("?t=", 1)[1])
+        self.assertRegex(seen[0].full_url, r"\?t=\d{10}$")
+        self.assertEqual(seen[0].headers.get("Cache-control"), "no-cache")
+        self.assertEqual(seen[0].headers.get("Pragma"), "no-cache")
+
+    def test_load_draft_remote_falls_back_to_timestamp_when_api_fails(self):
+        seen = []
+        payload = json.dumps(self.DRAFT).encode("utf-8")
+
+        def fake_urlopen(request, timeout=None):
+            seen.append(request)
+            return _FakeHttpResponse(payload)
+
+        with mock.patch.object(naver_blog_draft.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(naver_blog_draft, "resolve_head_sha", return_value=""):
+            _, base = naver_blog_draft.load_draft(naver_blog_draft.DRAFT_URL)
+        self.assertEqual(base, naver_blog_draft.DRAFT_URL)
+        self.assertRegex(seen[0].full_url, r"^" + re.escape(naver_blog_draft.DRAFT_URL) + r"\?t=\d{10}$")
+
+    def test_load_draft_with_empty_sha_skips_api_lookup(self):
+        payload = json.dumps(self.DRAFT).encode("utf-8")
+        with mock.patch.object(
+            naver_blog_draft.urllib.request, "urlopen", return_value=_FakeHttpResponse(payload)
+        ), mock.patch.object(naver_blog_draft, "resolve_head_sha") as api:
+            naver_blog_draft.load_draft(naver_blog_draft.DRAFT_URL, sha="")
+        api.assert_not_called()
+
+    def test_relative_image_url_inherits_rewritten_commit_sha(self):
+        payload = json.dumps(self.DRAFT).encode("utf-8")
+        with mock.patch.object(
+            naver_blog_draft.urllib.request, "urlopen", return_value=_FakeHttpResponse(payload)
+        ):
+            _, base = naver_blog_draft.load_draft(naver_blog_draft.DRAFT_URL, sha=self.SHA)
+        images = naver_blog_draft.normalize_images(["01-main.jpg"], base)
+        self.assertEqual(
+            images[0]["url"],
+            f"https://raw.githubusercontent.com/brianmcnife/daily-link/{self.SHA}/naver-blog/01-main.jpg",
+        )
+
+    def test_download_to_busts_image_url_cache(self):
+        seen = []
+
+        def fake_urlopen(request, timeout=None):
+            seen.append(request)
+            return _FakeHttpResponse(b"\xff\xd8jpeg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp) / "img" / "01-main.jpg"
+            with mock.patch.object(naver_blog_draft.urllib.request, "urlopen", side_effect=fake_urlopen):
+                size = naver_blog_draft.download_to(
+                    "https://raw.githubusercontent.com/brianmcnife/daily-link/main/naver-blog/01-main.jpg",
+                    dest,
+                )
+            self.assertEqual(size, 6)
+            self.assertEqual(dest.read_bytes(), b"\xff\xd8jpeg")
+        self.assertRegex(seen[0].full_url, r"01-main\.jpg\?t=\d{10}$")
+        self.assertEqual(seen[0].headers.get("Cache-control"), "no-cache")
+        self.assertEqual(seen[0].headers.get("Pragma"), "no-cache")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
