@@ -2720,5 +2720,686 @@ class CdpConnectTest(unittest.TestCase):
         self.assertIn("nohup", text)
 
 
+# ------------------------------------------------------------
+# naver_click.py — 네이버페이 포인트 잔액 조회·기록·메일
+# ------------------------------------------------------------
+def naver_click_sample_result(**overrides) -> dict:
+    result = {
+        "started_at": "2026-12-29T08:15:00+09:00",
+        "finished_at": "2026-12-29T08:16:23+09:00",
+        "elapsed": 83.0,
+        "total": 17,
+        "ok": 16,
+        "failed": 1,
+        "login_expired": 0,
+        "failed_items": ["[3] TimeoutError: https://campaign2.naver.com/..."],
+        "aborted": None,
+        "error": None,
+        "before": {
+            "status": "ok",
+            "balance": 12300,
+            "url": "https://point.pay.naver.com/pc/main",
+            "reason": "",
+            "checked_at": "2026-12-29T08:15:03+09:00",
+        },
+        "after": {
+            "status": "ok",
+            "balance": 12500,
+            "url": "https://point.pay.naver.com/pc/main",
+            "reason": "",
+            "checked_at": "2026-12-29T08:16:18+09:00",
+        },
+        "previous": {
+            "balance": 12000,
+            "date": "2026-12-28",
+            "recorded_at": "2026-12-28T08:16:05+09:00",
+        },
+    }
+    result.update(overrides)
+    return result
+
+
+class NaverPayBalanceParseTest(unittest.TestCase):
+    def test_same_line_labels(self):
+        self.assertEqual(naver_click.parse_npay_balance("보유 포인트 12,345원"), 12345)
+        self.assertEqual(naver_click.parse_npay_balance("내 포인트: 0원"), 0)
+        self.assertEqual(naver_click.parse_npay_balance("보유포인트 1,000,500원"), 1000500)
+        self.assertEqual(naver_click.parse_npay_balance("Npay 포인트 7,700P"), 7700)
+        self.assertEqual(naver_click.parse_npay_balance("포인트 잔액 3,300원"), 3300)
+
+    def test_label_and_amount_on_next_line(self):
+        raw = "\n".join(["홍길동님의 네이버페이", "보유 포인트", "12,345원", "포인트 내역"])
+        self.assertEqual(naver_click.parse_npay_balance(raw), 12345)
+
+    def test_amount_and_won_unit_split_lines(self):
+        raw = "\n".join(["내 포인트", "9,876", "원"])
+        self.assertEqual(naver_click.parse_npay_balance(raw), 9876)
+
+    def test_ignores_other_point_amounts(self):
+        raw = "\n".join(
+            [
+                "적립 예정 포인트 1,000원",
+                "소멸 예정 포인트 500원",
+                "최대 10,000원 적립 이벤트",
+            ]
+        )
+        self.assertIsNone(naver_click.parse_npay_balance(raw))
+
+    def test_does_not_take_other_amount_after_balance_label(self):
+        raw = "\n".join(["보유 포인트", "적립 예정 포인트 1,000원", "12,345원"])
+        self.assertIsNone(naver_click.parse_npay_balance(raw))
+
+    def test_blank_or_unrelated_text_returns_none(self):
+        for text in ("", "   ", "로그인 후 이용할 수 있어요", "포인트 200만원까지 보유 가능"):
+            self.assertIsNone(naver_click.parse_npay_balance(text))
+
+
+class _FakeBalanceResponse:
+    status = 200
+
+
+class _FakeBalancePage:
+    def __init__(self, routes):
+        self.routes = routes
+        self.url = "about:blank"
+        self._text = ""
+        self.closed = False
+        self.goto_calls = []
+
+    def goto(self, url, wait_until=None, timeout=None):
+        self.goto_calls.append((url, timeout))
+        outcome = self.routes.get(url)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, dict):
+            self.url = outcome.get("url", url)
+            self._text = outcome.get("text", "")
+            return _FakeBalanceResponse()
+        raise AssertionError(f"unexpected url: {url}")
+
+    def locator(self, selector):
+        if selector != "body":
+            raise AssertionError(selector)
+        page = self
+
+        class _Loc:
+            def inner_text(self, timeout=None):
+                return page._text
+
+        return _Loc()
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeBalanceContext:
+    def __init__(self, routes):
+        self.routes = routes
+        self.pages_created = []
+
+    def new_page(self):
+        page = _FakeBalancePage(self.routes)
+        self.pages_created.append(page)
+        return page
+
+
+class NaverPayBalanceLookupTest(unittest.TestCase):
+    URL1 = naver_click.NPAY_BALANCE_URLS[0]
+    URL2 = naver_click.NPAY_BALANCE_URLS[1]
+
+    def test_reads_balance_and_closes_own_tab(self):
+        routes = {self.URL1: {"text": "내 포인트\n12,345원\n포인트 내역"}}
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1, self.URL2))
+        self.assertEqual(result["status"], naver_click.BALANCE_OK)
+        self.assertEqual(result["balance"], 12345)
+        self.assertEqual(result["url"], self.URL1)
+        self.assertTrue(ctx.pages_created[0].closed)
+        self.assertEqual([call[0] for call in ctx.pages_created[0].goto_calls], [self.URL1])
+
+    def test_login_redirect_is_reported_as_session_expired(self):
+        routes = {
+            self.URL1: {
+                "url": "https://nid.naver.com/nidlogin.login?url=http%3A%2F%2Fpoint.pay.naver.com%2Fpc%2Fmain",
+                "text": "네이버 로그인",
+            }
+        }
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1, self.URL2))
+        self.assertEqual(result["status"], naver_click.BALANCE_LOGIN_EXPIRED)
+        self.assertIsNone(result["balance"])
+        self.assertEqual(naver_click.describe_balance_lookup(result), "조회 실패(세션 만료)")
+        # 로그인 만료는 다음 후보 주소로 넘어가지 않고 바로 알립니다.
+        self.assertEqual(len(ctx.pages_created[0].goto_calls), 1)
+        self.assertTrue(ctx.pages_created[0].closed)
+
+    def test_bridge_login_redirect_is_session_expired(self):
+        routes = {
+            self.URL1: {
+                "url": "https://point.pay.naver.com/bridge/login?redirectUrl=x",
+                "text": "로그인",
+            }
+        }
+        ctx = _FakeBalanceContext(routes)
+        result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1,))
+        self.assertEqual(result["status"], naver_click.BALANCE_LOGIN_EXPIRED)
+
+    def test_falls_back_to_next_url_when_parse_fails(self):
+        routes = {
+            self.URL1: {"text": "네이버페이 포인트 홈"},
+            self.URL2: {"text": "내 포인트\n8,800원"},
+        }
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1, self.URL2))
+        self.assertEqual(result["status"], naver_click.BALANCE_OK)
+        self.assertEqual(result["balance"], 8800)
+
+    def test_all_candidates_unparseable_is_parse_failed_without_balance(self):
+        routes = {url: {"text": "그냥 다른 화면"} for url in (self.URL1, self.URL2)}
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1, self.URL2))
+        self.assertEqual(result["status"], naver_click.BALANCE_PARSE_FAILED)
+        self.assertIsNone(result["balance"])
+        self.assertEqual(naver_click.describe_balance_lookup(result), "조회 실패(파싱 실패)")
+
+    def test_navigation_errors_are_error_status(self):
+        routes = {url: TimeoutError("slow") for url in (self.URL1, self.URL2)}
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1, self.URL2))
+        self.assertEqual(result["status"], naver_click.BALANCE_ERROR)
+        self.assertIsNone(result["balance"])
+        self.assertIn("접속 실패", naver_click.describe_balance_lookup(result))
+
+    def test_login_text_without_balance_label_is_session_expired(self):
+        routes = {self.URL1: {"text": "로그인 후 이용해 주세요"}}
+        ctx = _FakeBalanceContext(routes)
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, urls=(self.URL1,))
+        self.assertEqual(result["status"], naver_click.BALANCE_LOGIN_EXPIRED)
+
+
+class NaverPayBalanceStateTest(unittest.TestCase):
+    def test_save_and_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / ".home_auto_npay_balance.json"
+            self.assertTrue(
+                naver_click.save_balance_state(
+                    12345,
+                    date="2026-12-29",
+                    recorded_at="2026-12-29T08:16:00+09:00",
+                    before=12000,
+                    path=path,
+                )
+            )
+            state = naver_click.load_balance_state(path)
+        self.assertEqual(state["balance"], 12345)
+        self.assertEqual(state["date"], "2026-12-29")
+        self.assertEqual(state["recorded_at"], "2026-12-29T08:16:00+09:00")
+        self.assertEqual(state["before"], 12000)
+
+    def test_load_missing_or_broken_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            self.assertEqual(naver_click.load_balance_state(base / "missing.json"), {})
+            broken = base / "broken.json"
+            broken.write_text("{not json", encoding="utf-8")
+            self.assertEqual(naver_click.load_balance_state(broken), {})
+            bad = base / "bad.json"
+            bad.write_text(json.dumps({"balance": "abc"}), encoding="utf-8")
+            self.assertEqual(naver_click.load_balance_state(bad), {})
+            str_balance = base / "str.json"
+            str_balance.write_text(
+                json.dumps({"balance": "12,345", "date": "2026-12-28"}), encoding="utf-8"
+            )
+            self.assertEqual(naver_click.load_balance_state(str_balance)["balance"], 12345)
+
+    def test_format_signed_won(self):
+        self.assertEqual(naver_click.format_signed_won(200), "+200원")
+        self.assertEqual(naver_click.format_signed_won(-150), "-150원")
+        self.assertEqual(naver_click.format_signed_won(0), "0원")
+        self.assertEqual(naver_click.format_signed_won(None), "비교 불가")
+
+    def test_describe_balance_lookup(self):
+        self.assertEqual(naver_click.describe_balance_lookup({}), "미실행")
+        self.assertEqual(
+            naver_click.describe_balance_lookup({"status": "ok", "balance": 12345}), "12,345원"
+        )
+        self.assertEqual(
+            naver_click.describe_balance_lookup({"status": "login_expired"}),
+            "조회 실패(세션 만료)",
+        )
+        self.assertEqual(
+            naver_click.describe_balance_lookup({"status": "parse_failed"}),
+            "조회 실패(파싱 실패)",
+        )
+
+
+class NaverClickMailFormatTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 29, 8, 16, 23, tzinfo=KST)
+
+    def test_subject_with_balance(self):
+        result = naver_click_sample_result()
+        self.assertEqual(
+            naver_click.build_mail_subject(result, self.NOW),
+            "[네이버페이] 2026-12-29 클릭 적립 결과 (잔액 12,500원)",
+        )
+
+    def test_subject_uses_kst_date(self):
+        result = naver_click_sample_result()
+        utc_when = dt.datetime(2026, 12, 28, 15, 30, tzinfo=dt.timezone.utc)  # KST 12/29 00:30
+        self.assertEqual(
+            naver_click.build_mail_subject(result, utc_when),
+            "[네이버페이] 2026-12-29 클릭 적립 결과 (잔액 12,500원)",
+        )
+
+    def test_subject_parse_failed_and_expired(self):
+        failed = naver_click_sample_result(
+            before={"status": "parse_failed"},
+            after={"status": "parse_failed"},
+        )
+        self.assertEqual(
+            naver_click.build_mail_subject(failed, self.NOW),
+            "[네이버페이] 2026-12-29 클릭 적립 결과 (잔액 조회 실패)",
+        )
+        expired = naver_click_sample_result(
+            before={"status": "ok", "balance": 12300},
+            after={"status": "login_expired", "balance": None},
+        )
+        self.assertEqual(
+            naver_click.build_mail_subject(expired, self.NOW),
+            "[네이버페이] 2026-12-29 클릭 적립 결과 (로그인 세션 만료)",
+        )
+        click_expired = naver_click_sample_result(
+            before={"status": "parse_failed"},
+            after={"status": "parse_failed"},
+            login_expired=2,
+        )
+        self.assertEqual(
+            naver_click.build_mail_subject(click_expired, self.NOW),
+            "[네이버페이] 2026-12-29 클릭 적립 결과 (로그인 세션 만료)",
+        )
+
+    def test_body_contains_counts_balances_deltas_and_failures(self):
+        result = naver_click_sample_result()
+        body = naver_click.build_mail_body(result, self.NOW)
+        self.assertIn("네이버페이 적립 링크 자동 클릭 결과입니다.", body)
+        self.assertIn("· 실행 시각: 2026-12-29 08:15:00 ~ 08:16:23 (KST) · 83초", body)
+        self.assertIn("· 링크: 총 17개 · 성공 16 · 실패 1 · 로그인만료 0", body)
+        self.assertIn("· 클릭 전: 12,300원", body)
+        self.assertIn("· 클릭 후: 12,500원", body)
+        self.assertIn("· 이번 실행 전→후: +200원", body)
+        self.assertIn("· 직전 기록 대비: +500원 (직전 기록 12,000원 · 2026-12-28 08:16)", body)
+        self.assertIn("[실패 항목]", body)
+        self.assertIn("· [3] TimeoutError: https://campaign2.naver.com/...", body)
+        self.assertIn("맥북 naver_click.py --mail 자동 발송 · 2026-12-29 08:16:23 (KST)", body)
+        self.assertTrue(body.endswith("\n"))
+
+    def test_body_negative_delta_and_first_record(self):
+        first = naver_click_sample_result(previous={})
+        body = naver_click.build_mail_body(first, self.NOW)
+        self.assertIn("· 직전 기록 대비: 첫 기록 (비교할 직전 기록 없음)", body)
+        down = naver_click_sample_result(
+            before={"status": "ok", "balance": 12600},
+            after={"status": "ok", "balance": 12500},
+            previous={"balance": 12600, "date": "2026-12-28"},
+        )
+        body2 = naver_click.build_mail_body(down, self.NOW)
+        self.assertIn("· 이번 실행 전→후: -100원", body2)
+        self.assertIn("· 직전 기록 대비: -100원 (직전 기록 12,600원 · 2026-12-28)", body2)
+
+    def test_body_after_lookup_failed_uses_before_balance_for_delta(self):
+        result = naver_click_sample_result(after={"status": "parse_failed", "balance": None})
+        body = naver_click.build_mail_body(result, self.NOW)
+        self.assertIn("· 클릭 후: 조회 실패(파싱 실패)", body)
+        self.assertIn("· 이번 실행 전→후: 비교 불가", body)
+        self.assertIn(
+            "· 직전 기록 대비: +300원 (직전 기록 12,000원 · 2026-12-28 08:16 · 클릭 전 잔액 기준)",
+            body,
+        )
+
+    def test_body_login_expired_has_relogin_guide_and_abort_reason(self):
+        expired = naver_click_sample_result(
+            before={"status": "login_expired"},
+            after={"status": "login_expired"},
+            login_expired=2,
+            ok=0,
+            failed=0,
+            failed_items=[],
+        )
+        body = naver_click.build_mail_body(expired, self.NOW)
+        self.assertIn("· 클릭 전: 조회 실패(세션 만료)", body)
+        self.assertIn("· 클릭 후: 조회 실패(세션 만료)", body)
+        self.assertIn("· 직전 기록 대비: 비교 불가", body)
+        self.assertIn("python3 login_once.py", body)
+        aborted = naver_click_sample_result(
+            aborted="실행할 링크가 없어요.",
+            before={},
+            after={},
+            total=0,
+            ok=0,
+            failed=0,
+            failed_items=[],
+        )
+        body2 = naver_click.build_mail_body(aborted, self.NOW)
+        self.assertIn("· 실행 중단: 실행할 링크가 없어요.", body2)
+        self.assertIn("· 클릭 전: 미실행", body2)
+        self.assertIn("· 클릭 후: 미실행", body2)
+
+    def test_telegram_summary_has_balance_line_and_keeps_old_fields(self):
+        result = naver_click_sample_result()
+        summary = naver_click.build_telegram_summary(result, "2026-12-29")
+        self.assertIn("✅ 자동 /click 완료 (일부 실패) (2026-12-29 ", summary)
+        self.assertIn("성공 16 · 실패 1 · 로그인만료 0 · 83초", summary)
+        self.assertIn(
+            "💰 네이버페이 잔액: 12,500원 (이번 실행 전→후 +200원 · 직전 기록 대비 +500원)", summary
+        )
+        self.assertIn("실패 항목:", summary)
+        expired = naver_click_sample_result(
+            before={"status": "login_expired"},
+            after={"status": "login_expired"},
+            login_expired=2,
+            ok=0,
+            failed=0,
+            failed_items=[],
+        )
+        summary2 = naver_click.build_telegram_summary(expired, "2026-12-29")
+        self.assertIn("⚠️ 자동 /click 완료 (로그인 만료)", summary2)
+        self.assertIn("💰 네이버페이 잔액: 조회 실패(세션 만료)", summary2)
+        self.assertIn("start_chrome.sh 창에서 다시 로그인해 주세요.", summary2)
+        abort = naver_click_sample_result(aborted="링크 목록 파일이 없어요: x", before={}, after={})
+        summary3 = naver_click.build_telegram_summary(abort, "2026-12-29")
+        self.assertEqual(summary3, "⚠️ 자동 /click 중단 (2026-12-29)\n링크 목록 파일이 없어요: x")
+
+
+class NaverClickMailTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 29, 8, 16, 23, tzinfo=KST)
+    PW = "abcd efgh ijkl mnop"
+    PW_NORMALIZED = "abcdefghijklmnop"
+
+    def _paths(self, tmpdir: str) -> dict:
+        base = pathlib.Path(tmpdir)
+        return {
+            "password_path": base / ".home_auto_gmail_app_pw.txt",
+            "config_path": base / ".home_auto_gmail.json",
+        }
+
+    def _fake_smtp(self, created: list):
+        class FakeSMTP:
+            def __init__(self, host, port, context=None, timeout=None):
+                self.host = host
+                self.port = port
+                self.logins = []
+                self.sent = []
+                created.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def login(self, user, password):
+                self.logins.append((user, password))
+
+            def send_message(self, message):
+                self.sent.append(message)
+
+        return FakeSMTP
+
+    def test_sends_mail_with_shared_config_and_smtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            created = []
+            out = []
+            result = naver_click_sample_result()
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)):
+                code = naver_click.send_click_mail(
+                    result,
+                    password_path=p["password_path"],
+                    config_path=p["config_path"],
+                    now=self.NOW,
+                    log=out.append,
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 1)
+        server = created[0]
+        self.assertEqual((server.host, server.port), ("smtp.gmail.com", 465))
+        self.assertEqual(server.logins, [("iloveshinji@gmail.com", self.PW_NORMALIZED)])
+        self.assertEqual(len(server.sent), 1)
+        message = server.sent[0]
+        self.assertEqual(message["Subject"], "[네이버페이] 2026-12-29 클릭 적립 결과 (잔액 12,500원)")
+        self.assertEqual(message["From"], "iloveshinji@gmail.com")
+        self.assertEqual(message["To"], "iloveshinji@gmail.com")
+        self.assertTrue(message["Date"])
+        body = message.get_content()
+        self.assertIn("· 클릭 후: 12,500원", body)
+        self.assertIn("· 직전 기록 대비: +500원", body)
+        self.assertTrue(
+            any(
+                "📧 전송: [네이버페이] 2026-12-29 클릭 적립 결과 (잔액 12,500원) → iloveshinji@gmail.com" in line
+                for line in out
+            )
+        )
+
+    def test_missing_app_password_returns_2_without_sending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            out = []
+            created = []
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)):
+                code = naver_click.send_click_mail(
+                    naver_click_sample_result(),
+                    password_path=p["password_path"],
+                    config_path=p["config_path"],
+                    now=self.NOW,
+                    log=out.append,
+                )
+        self.assertEqual(code, 2)
+        self.assertEqual(created, [])
+        text = "\n".join(out)
+        self.assertIn("Gmail 앱 비밀번호", text)
+        self.assertIn("card_sms_check.py --setup-mail", text)
+
+    def test_dry_run_previews_without_password_or_smtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            out = []
+            created = []
+            with mock.patch.object(card_sms_check.smtplib, "SMTP_SSL", self._fake_smtp(created)):
+                code = naver_click.send_click_mail(
+                    naver_click_sample_result(),
+                    password_path=p["password_path"],
+                    config_path=p["config_path"],
+                    now=self.NOW,
+                    log=out.append,
+                    dry_run=True,
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(created, [])
+        text = "\n".join(out)
+        self.assertIn(
+            "[메일 미리보기 · 발송 안 함] [네이버페이] 2026-12-29 클릭 적립 결과 (잔액 12,500원) → iloveshinji@gmail.com",
+            text,
+        )
+        self.assertIn("· 클릭 후: 12,500원", text)
+
+    def test_to_and_config_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            card_sms_check.save_app_password(self.PW, p["password_path"])
+            p["config_path"].write_text(
+                json.dumps({"to": "config@example.com", "user": "me@gmail.com"}), encoding="utf-8"
+            )
+            sent = []
+            code = naver_click.send_click_mail(
+                naver_click_sample_result(),
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=lambda message: None,
+                send_func=lambda *args: sent.append(args),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(sent[0][2], "me@gmail.com")
+            self.assertEqual(sent[0][3], "config@example.com")
+            sent.clear()
+            code = naver_click.send_click_mail(
+                naver_click_sample_result(),
+                to_arg="cli@example.com",
+                password_path=p["password_path"],
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=lambda message: None,
+                send_func=lambda *args: sent.append(args),
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(sent[0][3], "cli@example.com")
+
+    def test_send_failure_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._paths(tmp)
+            out = []
+
+            def fail(*args):
+                raise smtplib.SMTPServerDisconnected("boom")
+
+            code = naver_click.send_click_mail(
+                naver_click_sample_result(),
+                password="x" * 16,
+                config_path=p["config_path"],
+                now=self.NOW,
+                log=out.append,
+                send_func=fail,
+            )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("메일 발송 실패" in line for line in out))
+
+
+class NaverClickCronTest(unittest.TestCase):
+    OLD_NAVER_LINE = (
+        "15 8 * * * cd /Users/brian/Downloads/macbook-automation && "
+        "/Users/brian/.home_auto_venv/bin/python3 naver_click.py --notify >> logs/cron.log 2>&1"
+    )
+    CARD_LINE = (
+        "* * * * * cd '/Users/brian/Downloads/macbook-automation' && '/usr/bin/python3' "
+        "card_sms_check.py --mail >> logs/card_mail.log 2>&1"
+    )
+    ADPOST_LINE = (
+        "20 9 * * * cd '/Users/brian/Downloads/macbook-automation' && '/usr/bin/python3' "
+        "adpost_check.py --mail >> logs/adpost_mail.log 2>&1"
+    )
+
+    def test_build_cron_line_has_notify_and_mail(self):
+        line = naver_click.build_click_cron_line(
+            "15 8 * * *",
+            pathlib.Path("/Users/brian/Downloads/macbook-automation"),
+            "/Users/brian/.home_auto_venv/bin/python3",
+        )
+        self.assertEqual(
+            line,
+            "15 8 * * * cd /Users/brian/Downloads/macbook-automation && "
+            "/Users/brian/.home_auto_venv/bin/python3 naver_click.py --notify --mail "
+            ">> logs/cron.log 2>&1",
+        )
+        legacy = naver_click.build_click_cron_line(
+            "15 8 * * *", pathlib.Path("/x"), "/usr/bin/python3", notify=True, mail=False
+        )
+        self.assertIn("naver_click.py --notify >>", legacy)
+        self.assertNotIn("--mail", legacy)
+
+    def test_merge_updates_only_naver_click_line_and_is_idempotent(self):
+        existing = "\n".join(
+            [self.CARD_LINE, self.OLD_NAVER_LINE, self.ADPOST_LINE, "0 3 * * * /bin/echo other"]
+        )
+        new_line = naver_click.build_click_cron_line(
+            "15 8 * * *",
+            "/Users/brian/Downloads/macbook-automation",
+            "/Users/brian/.home_auto_venv/bin/python3",
+        )
+        merged = naver_click.merge_cron_lines(existing, new_line)
+        lines = merged.strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], self.CARD_LINE)
+        self.assertEqual(lines[1], self.ADPOST_LINE)
+        self.assertEqual(lines[2], "0 3 * * * /bin/echo other")
+        self.assertEqual(lines[3], new_line)
+        self.assertIn("naver_click.py --notify --mail >> logs/cron.log 2>&1", lines[3])
+        self.assertNotIn("naver_click.py --notify >>", merged)
+        self.assertEqual(naver_click.merge_cron_lines(merged, new_line), merged)
+        self.assertEqual(naver_click.merge_cron_lines("", new_line), new_line + "\n")
+
+    def test_install_cron_roundtrip_keeps_other_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = "\n".join([self.CARD_LINE, self.OLD_NAVER_LINE, self.ADPOST_LINE]) + "\n"
+            state = {"crontab": existing}
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd == ["crontab", "-l"]:
+                    return types.SimpleNamespace(returncode=0, stdout=state["crontab"], stderr="")
+                if cmd == ["crontab", "-"]:
+                    state["crontab"] = kwargs["input"]
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(cmd)
+
+            out = io.StringIO()
+            with mock.patch.object(naver_click.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(naver_click, "HERE", pathlib.Path(tmp)), \
+                    mock.patch.object(sys, "stdout", out):
+                code = naver_click.install_cron()
+            lines = state["crontab"].strip().splitlines()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], self.CARD_LINE)
+        self.assertEqual(lines[1], self.ADPOST_LINE)
+        self.assertTrue(lines[2].startswith("15 8 * * * cd "))
+        self.assertIn("naver_click.py --notify --mail >> logs/cron.log 2>&1", lines[2])
+        self.assertNotIn("naver_click.py --notify >>", state["crontab"])
+        self.assertIn("--notify --mail 포함", out.getvalue())
+
+    def test_main_install_cron_flag_does_not_run_click(self):
+        with mock.patch.object(naver_click, "install_cron", return_value=0) as install, \
+                mock.patch.object(naver_click, "load_url_text") as loader:
+            code = naver_click.main(["--install-cron"])
+        self.assertEqual(code, 0)
+        install.assert_called_once_with("15 8 * * *", notify=True, mail=True)
+        loader.assert_not_called()
+
+    def test_main_dry_run_mail_on_missing_urls_previews_without_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            out = io.StringIO()
+            with mock.patch.object(naver_click, "HERE", base), \
+                    mock.patch.object(naver_click, "BALANCE_STATE_FILE", base / ".home_auto_npay_balance.json"), \
+                    mock.patch.object(card_sms_check, "GMAIL_CONFIG_FILE", base / "gmail.json"), \
+                    mock.patch.object(naver_click, "sync_playwright") as pw, \
+                    mock.patch.object(sys, "stdout", out):
+                code = naver_click.main(
+                    [
+                        "--dry-run-mail",
+                        "--urls",
+                        str(base / "nope.txt"),
+                        "--source",
+                        str(base / "nope_src.txt"),
+                    ]
+                )
+        self.assertEqual(code, 1)
+        text = out.getvalue()
+        self.assertIn("[메일 미리보기 · 발송 안 함] [네이버페이]", text)
+        self.assertIn("· 실행 중단: 링크 목록 파일이 없어요", text)
+        self.assertIn("(잔액 조회 실패)", text)
+        pw.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

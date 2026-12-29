@@ -13,7 +13,17 @@
 #    python3 naver_click.py --seconds 5     # 링크당 체류 시간 변경
 #    python3 naver_click.py --urls 다른파일.txt
 #    python3 naver_click.py --notify        # 끝나면 텔레그램으로 결과 요약 전송
-#    python3 naver_click.py --install-cron  # 매일 08:15 자동 실행(--notify 포함) 등록
+#    python3 naver_click.py --mail          # 끝나면 결과·네이버페이 포인트 잔액을 Gmail로 발송
+#    python3 naver_click.py --dry-run-mail  # 메일을 보내지 않고 제목·본문만 미리보기
+#    python3 naver_click.py --install-cron  # 매일 08:15 자동 실행(--notify --mail 포함) 등록
+#
+#  네이버페이 포인트 잔액
+#   - 클릭 실행 전·후에 일반 크롬(CDP 9222) 세션으로 네이버페이 포인트 페이지를 열어
+#     보유 포인트 잔액을 읽습니다. 직전 기록은 ~/.home_auto_npay_balance.json 에 저장합니다.
+#   - 잔액을 못 읽거나 로그인이 풀렸으면 0원으로 추정하지 않고
+#     '조회 실패(세션 만료)' / '조회 실패(파싱 실패)' 로 표시합니다.
+#   - --mail 메일은 카드 문자·애드포스트 메일과 같은 Gmail 설정을 그대로 씁니다:
+#       ~/.home_auto_gmail_app_pw.txt · ~/.home_auto_gmail.json(선택)
 #
 #  urls_source.txt 에 목록 주소(예: GitHub Gist raw 주소)를 적어 두면
 #  실행할 때마다 그 주소에서 최신 링크 목록을 받아 옵니다. (urls.txt 는 예비용)
@@ -30,6 +40,7 @@ import pathlib
 import random
 import re
 import shlex
+import smtplib
 import subprocess
 import sys
 import time
@@ -513,6 +524,567 @@ def open_context(p, *, headless: bool, args: list[str] | None = None, log=None, 
     return launch_context(p, headless=headless, args=args, **extra)
 
 
+# ------------------------------------------------------------
+# 네이버페이 포인트 잔액 조회 · 기록 (매일 클릭 전/후)
+# ------------------------------------------------------------
+KST = dt.timezone(dt.timedelta(hours=9))
+NPAY_BALANCE_URLS = (
+    "https://point.pay.naver.com/pc/main",
+    "https://new-m.pay.naver.com/pcpay",
+    "https://order.pay.naver.com/home",
+    "https://pay.naver.com/",
+)
+BALANCE_STATE_FILE = pathlib.Path.home() / ".home_auto_npay_balance.json"
+BALANCE_LOOKUP_TIMEOUT_S = 40.0
+BALANCE_GOTO_TIMEOUT_MS = 20_000
+BALANCE_TEXT_WAIT_S = 6.0
+BALANCE_POLL_MS = 500
+BALANCE_AFTER_RETRY_DELAY_S = 2.0
+
+BALANCE_OK = "ok"
+BALANCE_LOGIN_EXPIRED = "login_expired"
+BALANCE_PARSE_FAILED = "parse_failed"
+BALANCE_ERROR = "error"
+
+# 잔액 라벨(우선순위 순서). 공백·대소문자는 무시하고 비교합니다.
+NPAY_BALANCE_LABELS = (
+    "보유 포인트",
+    "내 포인트",
+    "포인트 잔액",
+    "사용 가능 포인트",
+    "사용가능 포인트",
+    "네이버페이 포인트",
+    "Npay 포인트",
+    "잔여 포인트",
+)
+# '적립 예정 포인트' 같은 다른 포인트 안내를 잔액으로 잘못 읽지 않도록 거르는 말
+NPAY_OTHER_POINT_HINTS = (
+    "적립 예정",
+    "소멸 예정",
+    "사용 예정",
+    "전환 가능",
+    "포인트 받기",
+    "이벤트",
+)
+NPAY_LOGIN_TEXT_HINTS = (
+    "로그인 후 이용",
+    "로그인이 필요",
+    "로그인 후 확인",
+    "네이버 로그인",
+    "로그인하기",
+)
+
+
+def _now_kst(now: dt.datetime | None = None) -> dt.datetime:
+    now = now or dt.datetime.now(KST)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").replace("\u00a0", " ")).lower()
+
+
+def _to_won_number(raw: str) -> int | None:
+    digits = re.sub(r"[,:\s]", "", raw or "")
+    if not digits.isdigit():
+        return None
+    return int(digits)
+
+
+def _amount_at(tail: str) -> int | None:
+    """'12,345원' / '12,345P' / '12,345포인트' 처럼 라벨 바로 뒤에 오는 금액만 읽습니다."""
+    match = re.match(r"^[:：]?([\d,]+)(?:원|p|포인트)", tail or "")
+    if not match:
+        return None
+    return _to_won_number(match.group(1))
+
+
+def parse_npay_balance(raw_text: str) -> int | None:
+    """네이버페이 포인트 페이지 본문에서 보유 포인트 잔액(원)을 읽습니다.
+
+    '보유 포인트 12,345원' / '내 포인트\n12,345원' 처럼 라벨 바로 뒤(같은 줄 또는
+    가까운 아래 줄)에 금액이 있을 때만 읽습니다. '적립 예정 포인트' 같은 다른 금액을
+    잔액으로 잘못 읽지 않으며, 못 찾으면 0원으로 추정하지 않고 None 을 돌려줍니다.
+    """
+    text = (raw_text or "").replace("\u00a0", " ")
+    if not text.strip():
+        return None
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    squashed = [_squash(line) for line in lines]
+
+    for label in NPAY_BALANCE_LABELS:
+        target = _squash(label)
+        for idx, flat in enumerate(squashed):
+            pos = flat.find(target)
+            if pos < 0:
+                continue
+            tail = flat[pos + len(target):]
+            value = _amount_at(tail)
+            if value is not None:
+                return value
+            if re.search(r"\d", tail):
+                # 라벨 뒤에 숫자가 있지만 금액 형식이 아니면 이 줄은 건너뜁니다.
+                continue
+            # 라벨만 있는 줄 → 아래 1~3줄 안에서 금액 찾기
+            for j in range(idx + 1, min(len(lines), idx + 4)):
+                nxt = squashed[j]
+                if any(_squash(hint) in nxt for hint in NPAY_OTHER_POINT_HINTS):
+                    break
+                value = _amount_at(nxt)
+                if value is not None:
+                    return value
+                if re.fullmatch(r"[:：]?[\d,]+", nxt) and j + 1 < len(lines):
+                    # 금액과 단위('원')가 다른 줄로 나뉜 경우
+                    if squashed[j + 1].startswith(("원", "p", "포인트")):
+                        value = _to_won_number(nxt)
+                        if value is not None:
+                            return value
+                break
+    return None
+
+
+def _balance_result(status: str, balance: int | None = None, url: str = "", reason: str = "") -> dict:
+    return {
+        "status": status,
+        "balance": balance,
+        "url": url or "",
+        "reason": reason or "",
+        "checked_at": dt.datetime.now(KST).isoformat(timespec="seconds"),
+    }
+
+
+def _read_body_text(page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=5000)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_balance_login_expired(url: str, text: str) -> bool:
+    """잔액 페이지가 로그인 화면(또는 로그인 안내)으로 빠졌는지."""
+    if is_login_url(url):
+        return True
+    flat = _squash(text)
+    if not flat or "로그아웃" in flat:
+        return False
+    if parse_npay_balance(text) is not None:
+        return False
+    return any(_squash(hint) in flat for hint in NPAY_LOGIN_TEXT_HINTS)
+
+
+def lookup_npay_balance(context, log=None, urls=None, now: dt.datetime | None = None) -> dict:
+    """네이버페이 포인트 페이지에서 보유 포인트 잔액을 읽습니다.
+
+    · 지금 브라우저 컨텍스트(일반 크롬 CDP 포함)에 전용 탭을 하나 열어 후보 주소를
+      차례로 방문하고, 끝나면 그 탭만 닫습니다.
+    · 잔액을 못 읽었거나 로그인이 풀렸으면 0원으로 추정하지 않고 상태를 그대로 돌려줍니다.
+    """
+    emit = log or (lambda message: None)
+    candidates = tuple(urls or NPAY_BALANCE_URLS)
+    deadline = time.time() + BALANCE_LOOKUP_TIMEOUT_S
+
+    def result(status, balance=None, url="", reason=""):
+        res = _balance_result(status, balance, url, reason)
+        if now is not None:
+            res["checked_at"] = _now_kst(now).isoformat(timespec="seconds")
+        return res
+
+    page = None
+    try:
+        try:
+            page = context.new_page()
+        except Exception as exc:  # noqa: BLE001
+            return result(BALANCE_ERROR, reason=f"새 탭을 열지 못함 ({exc.__class__.__name__})")
+
+        last_status = BALANCE_ERROR
+        last_url = ""
+        last_reason = ""
+        for url in candidates:
+            remaining = deadline - time.time()
+            if remaining <= 1.0:
+                last_reason = last_reason or "조회 시간 초과"
+                break
+            goto_timeout = int(min(BALANCE_GOTO_TIMEOUT_MS, max(1000.0, remaining * 1000.0)))
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout)
+            except Exception as exc:  # noqa: BLE001
+                last_status = BALANCE_ERROR
+                last_url = url
+                last_reason = f"접속 실패 ({exc.__class__.__name__})"
+                emit(f"[잔액] 접속 실패 {url} ({exc.__class__.__name__})")
+                continue
+
+            wait_until = time.time() + min(BALANCE_TEXT_WAIT_S, max(1.0, deadline - time.time()))
+            login_expired = False
+            balance = None
+            while True:
+                try:
+                    current_url = page.url or url
+                except Exception:  # noqa: BLE001
+                    current_url = url
+                text = _read_body_text(page)
+                if is_login_url(current_url):
+                    login_expired = True
+                    break
+                balance = parse_npay_balance(text)
+                if balance is not None:
+                    break
+                if is_balance_login_expired(current_url, text):
+                    login_expired = True
+                    break
+                if time.time() >= wait_until:
+                    break
+                try:
+                    page.wait_for_timeout(BALANCE_POLL_MS)
+                except Exception:  # noqa: BLE001
+                    time.sleep(BALANCE_POLL_MS / 1000.0)
+
+            try:
+                final_url = page.url or url
+            except Exception:  # noqa: BLE001
+                final_url = url
+            if login_expired:
+                emit(f"[잔액] 로그인 세션 만료 — {final_url[:100]}")
+                return result(BALANCE_LOGIN_EXPIRED, url=final_url, reason="로그인 화면으로 이동")
+            if balance is not None:
+                emit(f"[잔액] 네이버페이 포인트 {balance:,}원 — {final_url[:100]}")
+                return result(BALANCE_OK, balance, final_url)
+            last_status = BALANCE_PARSE_FAILED
+            last_url = final_url
+            last_reason = "본문에서 보유 포인트 금액을 찾지 못함"
+            emit(f"[잔액] 파싱 실패 — {final_url[:100]}")
+        return result(last_status, url=last_url, reason=last_reason or "후보 페이지에서 잔액을 읽지 못함")
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def load_balance_state(path: pathlib.Path | str | None = None) -> dict:
+    """직전 실행에서 저장한 네이버페이 포인트 잔액 기록."""
+    target = pathlib.Path(path) if path is not None else BALANCE_STATE_FILE
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    balance = raw.get("balance")
+    if isinstance(balance, bool):
+        return {}
+    if isinstance(balance, str):
+        balance = _to_won_number(balance)
+    if not isinstance(balance, int) or balance < 0:
+        return {}
+    state = {
+        "balance": balance,
+        "date": str(raw.get("date") or ""),
+        "recorded_at": str(raw.get("recorded_at") or ""),
+    }
+    before = raw.get("before")
+    if isinstance(before, int) and not isinstance(before, bool) and before >= 0:
+        state["before"] = before
+    return state
+
+
+def save_balance_state(
+    balance: int,
+    *,
+    date: str | None = None,
+    recorded_at: str | None = None,
+    before: int | None = None,
+    path: pathlib.Path | str | None = None,
+) -> bool:
+    """이번 실행에서 확인한 잔액을 ~/.home_auto_npay_balance.json 에 저장합니다."""
+    target = pathlib.Path(path) if path is not None else BALANCE_STATE_FILE
+    now = _now_kst()
+    payload = {
+        "balance": int(balance),
+        "date": date or now.date().isoformat(),
+        "recorded_at": recorded_at or now.isoformat(timespec="seconds"),
+    }
+    if before is not None:
+        payload["before"] = int(before)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        return False
+
+
+def format_signed_won(delta: int | None) -> str:
+    if delta is None:
+        return "비교 불가"
+    if delta > 0:
+        return f"+{delta:,}원"
+    if delta < 0:
+        return f"-{abs(delta):,}원"
+    return "0원"
+
+
+def describe_balance_lookup(lookup: dict | None) -> str:
+    if not lookup or not lookup.get("status"):
+        return "미실행"
+    status = lookup.get("status")
+    if status == BALANCE_OK and isinstance(lookup.get("balance"), int):
+        return f"{int(lookup['balance']):,}원"
+    if status == BALANCE_LOGIN_EXPIRED:
+        return "조회 실패(세션 만료)"
+    if status == BALANCE_PARSE_FAILED:
+        return "조회 실패(파싱 실패)"
+    reason = lookup.get("reason") or ""
+    return f"조회 실패({reason})" if reason else "조회 실패"
+
+
+def _lookup_balance(lookup: dict | None) -> int | None:
+    if not lookup or lookup.get("status") != BALANCE_OK:
+        return None
+    balance = lookup.get("balance")
+    if isinstance(balance, int) and not isinstance(balance, bool):
+        return balance
+    return None
+
+
+def _parse_iso(value) -> dt.datetime | None:
+    if isinstance(value, dt.datetime):
+        return value if value.tzinfo else value.replace(tzinfo=KST)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)
+
+
+# ------------------------------------------------------------
+# 클릭 결과 + 네이버페이 포인트 잔액 → Gmail 자동 발송 (매일 08:15 cron)
+#   · 카드 문자 메일(card_sms_check.py)·애드포스트 메일과 같은 설정을 그대로 씁니다:
+#       ~/.home_auto_gmail_app_pw.txt (Google 앱 비밀번호 16자리, 0600)
+#       ~/.home_auto_gmail.json (선택: {"to": "...", "user": "..."})
+# ------------------------------------------------------------
+MAIL_SUBJECT_PREFIX = "[네이버페이]"
+MAIL_SUBJECT_RESULT = "클릭 적립 결과"
+
+
+def build_mail_subject(result: dict, when: dt.datetime | None = None) -> str:
+    """[네이버페이] YYYY-MM-DD 클릭 적립 결과 (잔액 X,XXX원 | 잔액 조회 실패 | 로그인 세션 만료)"""
+    date_text = _now_kst(when).strftime("%Y-%m-%d")
+    after_balance = _lookup_balance(result.get("after"))
+    before = result.get("before") or {}
+    after = result.get("after") or {}
+    if after_balance is not None:
+        tail = f"(잔액 {after_balance:,}원)"
+    elif (
+        after.get("status") == BALANCE_LOGIN_EXPIRED
+        or before.get("status") == BALANCE_LOGIN_EXPIRED
+        or int(result.get("login_expired") or 0) > 0
+    ):
+        tail = "(로그인 세션 만료)"
+    else:
+        tail = "(잔액 조회 실패)"
+    return f"{MAIL_SUBJECT_PREFIX} {date_text} {MAIL_SUBJECT_RESULT} {tail}"
+
+
+def build_mail_body(result: dict, when: dt.datetime | None = None) -> str:
+    stamp = _now_kst(when).strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = ["네이버페이 적립 링크 자동 클릭 결과입니다.", ""]
+
+    lines.append("[실행 요약]")
+    if result.get("aborted"):
+        lines.append(f"· 실행 중단: {result['aborted']}")
+    elif result.get("error"):
+        lines.append(f"· 실행 오류: {result['error']}")
+    started = _parse_iso(result.get("started_at"))
+    finished = _parse_iso(result.get("finished_at"))
+    elapsed = result.get("elapsed")
+    if started is not None and finished is not None:
+        start_text = started.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
+        end_text = finished.astimezone(KST).strftime("%H:%M:%S")
+        tail = f" · {float(elapsed):.0f}초" if elapsed is not None else ""
+        lines.append(f"· 실행 시각: {start_text} ~ {end_text} (KST){tail}")
+    else:
+        lines.append(f"· 실행 시각: {stamp} (KST)")
+    lines.append(
+        f"· 링크: 총 {int(result.get('total') or 0)}개 · 성공 {int(result.get('ok') or 0)}"
+        f" · 실패 {int(result.get('failed') or 0)} · 로그인만료 {int(result.get('login_expired') or 0)}"
+    )
+    lines.append("")
+
+    before = result.get("before") or {}
+    after = result.get("after") or {}
+    before_balance = _lookup_balance(before)
+    after_balance = _lookup_balance(after)
+    lines.append("[네이버페이 포인트 잔액]")
+    lines.append(f"· 클릭 전: {describe_balance_lookup(before)}")
+    lines.append(f"· 클릭 후: {describe_balance_lookup(after)}")
+    if before_balance is not None and after_balance is not None:
+        lines.append(f"· 이번 실행 전→후: {format_signed_won(after_balance - before_balance)}")
+    else:
+        lines.append("· 이번 실행 전→후: 비교 불가")
+
+    current = after_balance if after_balance is not None else before_balance
+    previous = result.get("previous") or {}
+    raw_prev = previous.get("balance")
+    prev_balance = raw_prev if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else None
+    if current is None:
+        lines.append("· 직전 기록 대비: 비교 불가")
+    elif prev_balance is None:
+        lines.append("· 직전 기록 대비: 첫 기록 (비교할 직전 기록 없음)")
+    else:
+        prev_dt = _parse_iso(previous.get("recorded_at"))
+        if prev_dt is not None:
+            prev_when = prev_dt.astimezone(KST).strftime("%Y-%m-%d %H:%M")
+        else:
+            prev_when = str(previous.get("date") or "")
+        prev_note = f" · {prev_when}" if prev_when else ""
+        ref_note = "" if after_balance is not None else " · 클릭 전 잔액 기준"
+        lines.append(
+            f"· 직전 기록 대비: {format_signed_won(current - prev_balance)}"
+            f" (직전 기록 {prev_balance:,}원{prev_note}{ref_note})"
+        )
+    lines.append("")
+
+    failed_items = result.get("failed_items") or []
+    if failed_items:
+        lines.append("[실패 항목]")
+        for item in failed_items[:10]:
+            lines.append(f"· {item}")
+        if len(failed_items) > 10:
+            lines.append(f"· (외 {len(failed_items) - 10}건)")
+        lines.append("")
+
+    login_expired = int(result.get("login_expired") or 0)
+    lookup_expired = (
+        before.get("status") == BALANCE_LOGIN_EXPIRED or after.get("status") == BALANCE_LOGIN_EXPIRED
+    )
+    if login_expired or lookup_expired:
+        lines.append("※ 네이버 세션이 만료됐어요. 맥북 터미널에서  python3 login_once.py  를 실행해 다시 로그인해 주세요.")
+        lines.append("")
+
+    lines.append("—")
+    lines.append(f"맥북 naver_click.py --mail 자동 발송 · {stamp} (KST)")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_telegram_balance_line(result: dict) -> str:
+    before = result.get("before") or {}
+    after = result.get("after") or {}
+    if not before and not after:
+        return ""
+    before_balance = _lookup_balance(before)
+    after_balance = _lookup_balance(after)
+    if before_balance is None and after_balance is None:
+        lookup = after if after else before
+        return f"💰 네이버페이 잔액: {describe_balance_lookup(lookup)}"
+    current = after_balance if after_balance is not None else before_balance
+    line = f"💰 네이버페이 잔액: {current:,}원"
+    parts: list[str] = []
+    if before_balance is not None and after_balance is not None:
+        parts.append(f"이번 실행 전→후 {format_signed_won(after_balance - before_balance)}")
+    else:
+        parts.append("클릭 전 기준")
+    previous = result.get("previous") or {}
+    raw_prev = previous.get("balance")
+    prev_balance = raw_prev if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else None
+    if prev_balance is not None:
+        parts.append(f"직전 기록 대비 {format_signed_won(current - prev_balance)}")
+    return line + " (" + " · ".join(parts) + ")"
+
+
+def build_telegram_summary(result: dict, date_text: str | None = None) -> str:
+    date_text = date_text or dt.date.today().isoformat()
+    if result.get("error"):
+        return f"❌ 자동 /click 오류 ({date_text})\n{result['error']}"
+    if result.get("aborted"):
+        return f"⚠️ 자동 /click 중단 ({date_text})\n{result['aborted']}"
+    login_expired = int(result.get("login_expired") or 0)
+    failed = int(result.get("failed") or 0)
+    if login_expired:
+        head = "⚠️ 자동 /click 완료 (로그인 만료)"
+    elif failed:
+        head = "✅ 자동 /click 완료 (일부 실패)"
+    else:
+        head = "✅ 자동 /click 완료"
+    summary = (
+        f"{head} ({date_text} {dt.datetime.now().strftime('%H:%M')})\n"
+        f"성공 {int(result.get('ok') or 0)} · 실패 {failed} · 로그인만료 {login_expired}"
+        f" · {float(result.get('elapsed') or 0):.0f}초"
+    )
+    balance_line = format_telegram_balance_line(result)
+    if balance_line:
+        summary += "\n" + balance_line
+    failed_items = result.get("failed_items") or []
+    if failed_items:
+        summary += "\n\n실패 항목:\n" + "\n".join(failed_items[:5])
+    if login_expired:
+        summary += "\n\n※ 네이버 세션이 만료됐어요. start_chrome.sh 창에서 다시 로그인해 주세요."
+    return summary
+
+
+def _load_mail_module():
+    """같은 폴더의 card_sms_check.py (메일 설정·SMTP 발송 공용 모듈)를 불러옵니다."""
+    here = str(HERE)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import card_sms_check  # noqa: PLC0415
+    return card_sms_check
+
+
+def send_click_mail(
+    result: dict,
+    *,
+    to_arg: str | None = None,
+    password: str | None = None,
+    password_path: pathlib.Path | str | None = None,
+    config_path: pathlib.Path | str | None = None,
+    now: dt.datetime | None = None,
+    log=None,
+    dry_run: bool = False,
+    send_func=None,
+) -> int:
+    """클릭 결과·네이버페이 포인트 잔액을 Gmail로 보냅니다.
+
+    종료 코드: 0 전송(또는 미리보기) / 1 발송 실패 / 2 Gmail 앱 비밀번호 없음
+    """
+    mail = _load_mail_module()
+    emit = log or (lambda message: print(message, flush=True))
+    now = _now_kst(now)
+    sender, recipient = mail.resolve_mail_addresses(to_arg, mail.load_mail_config(config_path))
+    subject = build_mail_subject(result, now)
+    body = build_mail_body(result, now)
+
+    if dry_run:
+        emit(f"[메일 미리보기 · 발송 안 함] {subject} → {recipient}")
+        emit(body.rstrip())
+        return 0
+
+    if password is None:
+        password = mail.load_app_password(password_path)
+    if not password:
+        emit("⚠️ Gmail 앱 비밀번호가 아직 없어요. 카드 문자 메일과 같은 비밀번호를 한 번만 저장해 주세요:")
+        emit("   python3 card_sms_check.py --setup-mail")
+        emit(f"   (저장할 파일: {pathlib.Path(mail.GMAIL_PW_FILE).expanduser()})")
+        return 2
+
+    send = send_func or mail.send_mail
+    try:
+        send(subject, body, sender, recipient, password)
+    except (smtplib.SMTPException, OSError) as exc:
+        emit(f"⚠️ 네이버페이 결과 메일 발송 실패: {exc.__class__.__name__}: {exc}")
+        return 1
+    emit(f"📧 전송: {subject} → {recipient}")
+    return 0
+
+
 def send_telegram_notify(text: str, log=None) -> bool:
     """bot_token.txt + allowed_chat_id.txt 가 있으면 텔레그램으로 결과 요약을 보냅니다."""
     token_file = HERE / "bot_token.txt"
@@ -547,8 +1119,41 @@ def send_telegram_notify(text: str, log=None) -> bool:
         return False
 
 
-def install_cron(schedule: str = "15 8 * * *", notify: bool = True) -> int:
-    """기존 crontab 을 유지하면서 naver_click.py 매일 자동 실행(--notify 포함)을 등록합니다."""
+def build_click_cron_line(
+    schedule: str,
+    script_dir: pathlib.Path | str,
+    python_exe: str,
+    notify: bool = True,
+    mail: bool = True,
+) -> str:
+    """매일 08:15 naver_click.py --notify --mail 실행 crontab 한 줄."""
+    flags = ""
+    if notify:
+        flags += " --notify"
+    if mail:
+        flags += " --mail"
+    base = pathlib.Path(script_dir)
+    return (
+        f"{schedule} cd {shlex.quote(str(base))} && "
+        f"{shlex.quote(str(python_exe))} naver_click.py{flags} >> logs/cron.log 2>&1"
+    )
+
+
+def merge_cron_lines(existing: str, new_line: str) -> str:
+    """기존 crontab 에서 naver_click.py 줄만 빼고 새 줄을 맨 뒤에 넣습니다(다른 줄은 그대로)."""
+    kept: list[str] = []
+    for line in (existing or "").splitlines():
+        if not line.strip():
+            continue
+        if "naver_click.py" in line:
+            continue
+        kept.append(line)
+    kept.append(new_line)
+    return "\n".join(kept) + "\n"
+
+
+def install_cron(schedule: str = "15 8 * * *", notify: bool = True, mail: bool = True) -> int:
+    """기존 crontab 을 유지하면서 naver_click.py 매일 자동 실행(--notify --mail 포함)을 등록합니다."""
     fields = schedule.split()
     if len(fields) != 5:
         print(f"[중단] cron 시간 형식이 잘못됐어요: {schedule!r} (예: '15 8 * * *')", file=sys.stderr)
@@ -556,28 +1161,24 @@ def install_cron(schedule: str = "15 8 * * *", notify: bool = True) -> int:
     py_bin = str(VENV_PY) if VENV_PY.exists() else sys.executable
     log_dir = HERE / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    notify_arg = " --notify" if notify else ""
-    new_line = (
-        f"{schedule} cd {shlex.quote(str(HERE))} && "
-        f"{shlex.quote(py_bin)} naver_click.py{notify_arg} >> logs/cron.log 2>&1"
-    )
+    new_line = build_click_cron_line(schedule, HERE, py_bin, notify=notify, mail=mail)
     res = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
     current = res.stdout if res.returncode == 0 else ""
-    kept = [line for line in current.splitlines() if line.strip() and "naver_click.py" not in line]
-    kept.append(new_line)
-    updated = "\n".join(kept) + "\n"
+    updated = merge_cron_lines(current, new_line)
     put = subprocess.run(["crontab", "-"], input=updated, capture_output=True, text=True, check=False)
     if put.returncode != 0:
         print(f"[중단] crontab 등록 실패: {put.stderr.strip()}", file=sys.stderr)
         return 1
-    print("✅ 매일 자동 실행 등록 완료 (--notify 포함)")
+    included = " ".join(flag for flag, on in (("--notify", notify), ("--mail", mail)) if on)
+    suffix = f" ({included} 포함)" if included else ""
+    print(f"✅ 매일 자동 실행 등록 완료{suffix}")
     print(f"  {new_line}")
     print("\n현재 crontab:")
     print(updated, end="")
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="적립 링크를 순서대로 열어 3초씩 머뭅니다.")
     parser.add_argument("--urls", default=str(HERE / "urls.txt"), help="링크 목록 파일 (기본: urls.txt)")
     parser.add_argument("--source", default=str(HERE / "urls_source.txt"), help="원격 목록 주소 파일 (선택)")
@@ -585,42 +1186,89 @@ def main() -> int:
     parser.add_argument("--headless", action="store_true", help="창 없이 실행 (자동 실행이 창을 못 열 때)")
     parser.add_argument("--limit", type=int, default=0, help="앞에서 몇 개만 처리 (0=전부)")
     parser.add_argument("--notify", action="store_true", help="끝나면 텔레그램으로 결과 요약 전송")
-    parser.add_argument("--install-cron", action="store_true", help="매일 자동 실행(기본 08:15, --notify 포함) crontab 등록")
+    parser.add_argument("--mail", action="store_true", help="끝나면 결과·네이버페이 포인트 잔액을 Gmail로 발송")
+    parser.add_argument("--to", default=None, help="받는 사람 메일 주소 (기본: ~/.home_auto_gmail.json 또는 iloveshinji@gmail.com)")
+    parser.add_argument("--dry-run-mail", action="store_true", help="메일을 보내지 않고 제목·본문만 미리보기")
+    parser.add_argument("--install-cron", action="store_true", help="매일 자동 실행(기본 08:15, --notify --mail 포함) crontab 등록")
     parser.add_argument("--schedule", default="15 8 * * *", help="--install-cron 용 시간 (기본: '15 8 * * *')")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.install_cron:
-        return install_cron(args.schedule, notify=True)
+        return install_cron(args.schedule, notify=True, mail=True)
 
     today = dt.date.today().isoformat()
     log = make_logger(HERE / "logs" / f"{today}.log")
+    started_at = dt.datetime.now(KST)
+    result: dict = {
+        "started_at": started_at.isoformat(timespec="seconds"),
+        "finished_at": None,
+        "elapsed": None,
+        "total": 0,
+        "ok": 0,
+        "failed": 0,
+        "login_expired": 0,
+        "failed_items": [],
+        "aborted": None,
+        "error": None,
+        "before": {},
+        "after": {},
+        "previous": load_balance_state(),
+    }
 
-    def notify(msg: str) -> None:
+    def finish(code: int) -> int:
+        finished = dt.datetime.now(KST)
+        result["finished_at"] = finished.isoformat(timespec="seconds")
+        if result.get("elapsed") is None:
+            result["elapsed"] = max(0.0, (finished - started_at).total_seconds())
+        after_balance = _lookup_balance(result.get("after"))
+        before_balance = _lookup_balance(result.get("before"))
+        current = after_balance if after_balance is not None else before_balance
+        if current is not None:
+            saved = save_balance_state(
+                current,
+                date=finished.date().isoformat(),
+                recorded_at=finished.isoformat(timespec="seconds"),
+                before=before_balance,
+            )
+            if saved:
+                log(f"[잔액] 기록 저장: {current:,}원 → {BALANCE_STATE_FILE}")
+            else:
+                log("[잔액] 기록 파일을 저장하지 못했어요.")
         if args.notify:
-            send_telegram_notify(msg, log=log)
+            send_telegram_notify(build_telegram_summary(result, today), log=log)
+        if args.mail or args.dry_run_mail:
+            try:
+                mail_code = send_click_mail(result, to_arg=args.to, log=log, dry_run=args.dry_run_mail)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[오류] 네이버페이 결과 메일 처리 실패({exc.__class__.__name__}): {exc}")
+                mail_code = 1
+            if mail_code != 0 and code == 0:
+                code = 1
+        return code
 
     log("=" * 56)
     log(f"적립 링크 실행 시작 (headless={args.headless}, 체류 {args.seconds:.0f}초)")
 
     text, origin = load_url_text(pathlib.Path(args.urls), pathlib.Path(args.source), log)
     if not text:
-        log(f"[중단] 링크 목록 파일이 없어요: {args.urls}")
-        notify(f"⚠️ 자동 /click 중단 ({today})\n링크 목록 파일이 없어요: {args.urls}")
-        return 1
+        result["aborted"] = f"링크 목록 파일이 없어요: {args.urls}"
+        log(f"[중단] {result['aborted']}")
+        return finish(1)
     urls = parse_urls(text)
     if args.limit and args.limit > 0:
         urls = urls[: args.limit]
+    result["total"] = len(urls)
     if not urls:
+        result["aborted"] = "실행할 링크가 없어요."
         log(f"[중단] {origin} 안에 실행할 링크가 없어요.")
-        notify(f"⚠️ 자동 /click 중단 ({today})\n실행할 링크가 없어요.")
-        return 1
+        return finish(1)
 
     log(f"[목록] {origin} · 링크 {len(urls)}개")
 
     if not PROFILE_DIR.exists():
+        result["aborted"] = "로그인 프로필이 없어요. login_once.py 를 먼저 실행해 주세요."
         log(f"[중단] 로그인 프로필이 없어요({PROFILE_DIR}). 먼저 'python3 login_once.py' 를 실행해 주세요.")
-        notify(f"⚠️ 자동 /click 중단 ({today})\n로그인 프로필이 없어요. login_once.py 를 먼저 실행해 주세요.")
-        return 1
+        return finish(1)
 
     ok = 0
     failed = 0
@@ -653,6 +1301,14 @@ def main() -> int:
             except Exception:  # noqa: BLE001
                 pass
 
+            # 클릭 전 네이버페이 포인트 잔액 (실패해도 클릭은 계속 진행)
+            log("[잔액] 클릭 전 네이버페이 포인트 잔액 확인")
+            try:
+                result["before"] = lookup_npay_balance(context, log=log)
+            except Exception as exc:  # noqa: BLE001
+                result["before"] = _balance_result(BALANCE_ERROR, reason=f"조회 오류 ({exc.__class__.__name__})")
+                log(f"[잔액] 클릭 전 조회 오류 ({exc.__class__.__name__})")
+
             for idx, url in enumerate(urls, start=1):
                 label = f"[{idx}/{len(urls)}]"
                 page = context.pages[0] if context.pages else context.new_page()
@@ -681,6 +1337,27 @@ def main() -> int:
                     except Exception:  # noqa: BLE001
                         pass
 
+            # 클릭 후 네이버페이 포인트 잔액 (실패해도 전체 실행은 정상 종료)
+            log("[잔액] 클릭 후 네이버페이 포인트 잔액 확인")
+            try:
+                after = lookup_npay_balance(context, log=log)
+                before_balance = _lookup_balance(result.get("before"))
+                after_balance = _lookup_balance(after)
+                if (
+                    before_balance is not None
+                    and after_balance is not None
+                    and after_balance == before_balance
+                ):
+                    # 적립 반영이 조금 늦을 수 있어 잠시 뒤 한 번 더 읽습니다.
+                    time.sleep(BALANCE_AFTER_RETRY_DELAY_S)
+                    retry = lookup_npay_balance(context, log=log)
+                    if _lookup_balance(retry) is not None:
+                        after = retry
+                result["after"] = after
+            except Exception as exc:  # noqa: BLE001
+                result["after"] = _balance_result(BALANCE_ERROR, reason=f"조회 오류 ({exc.__class__.__name__})")
+                log(f"[잔액] 클릭 후 조회 오류 ({exc.__class__.__name__})")
+
             if login_expired == 0:
                 try:
                     backed = save_cookies_backup(context)
@@ -700,30 +1377,18 @@ def main() -> int:
         log(f"[오류] 브라우저 실행 실패({exc.__class__.__name__}): {exc}")
         if not args.headless:
             log("       창을 못 여는 환경이면 --headless 를 붙여 다시 실행해 보세요.")
-        notify(f"❌ 자동 /click 오류 ({today})\n브라우저 실행 실패: {exc.__class__.__name__}")
-        return 1
+        result["error"] = f"브라우저 실행 실패: {exc.__class__.__name__}"
+        return finish(1)
 
     elapsed = time.time() - started
+    result["ok"] = ok
+    result["failed"] = failed
+    result["login_expired"] = login_expired
+    result["failed_items"] = failed_items
+    result["elapsed"] = elapsed
     log(f"완료: 성공 {ok} · 실패 {failed} · 로그인만료 {login_expired} · {elapsed:.0f}초")
     log("=" * 56)
-    if login_expired:
-        head = "⚠️ 자동 /click 완료 (로그인 만료)"
-    elif failed:
-        head = "✅ 자동 /click 완료 (일부 실패)"
-    else:
-        head = "✅ 자동 /click 완료"
-    summary = (
-        f"{head} ({today} {dt.datetime.now().strftime('%H:%M')})\n"
-        f"성공 {ok} · 실패 {failed} · 로그인만료 {login_expired} · {elapsed:.0f}초"
-    )
-    if failed_items:
-        summary += "\n\n실패 항목:\n" + "\n".join(failed_items[:5])
-    if login_expired:
-        summary += "\n\n※ 네이버 세션이 만료됐어요. start_chrome.sh 창에서 다시 로그인해 주세요."
-    notify(summary)
-    if login_expired:
-        return 3
-    return 0
+    return finish(3 if login_expired else 0)
 
 
 if __name__ == "__main__":
