@@ -1,20 +1,23 @@
-# 2026-12-30 (수) 네이버페이 클릭/체류 적립 링크 (18건)
-# 출처: yadolee.com/lifeinfo/3007, etoland.co.kr (2026-12-30 일일적립), damoang.net/economy/85026
+# 2026-12-31 (목) 네이버페이 클릭/체류 적립 링크 (21건)
+# 출처: yadolee.com/lifeinfo/3010, etoland.co.kr (2026-12-31 일일적립), damoang.net/economy/85062
 
 # [12원] SK Telecom T 로밍 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/1284617
 
-# [15원] LG생활건강 건강기능식품몰 (2026-12-30)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026123001_2612_1035
+# [15원] 이케아 코리아 (2026-12-31)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026123101_2701_1213
 
-# [1원] Npay 혜택 (2026-12-30)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261230
+# [5원] Npay 우리체크카드 (2026-12-31)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026120706_2612_1231
 
-# [1원] Npay 보험 상담 (2026-12-30)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_advice_261230
+# [1원] Npay 혜택 (2026-12-31)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261231
 
-# [1원] Npay 결제혜택 연말 럭키드로우 (2026-12-30)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_seasonal_261230
+# [1원] Npay 주택화재보험 (2026-12-31)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_homefire_261231
+
+# [1원] Npay 머니카드 Y (2026-12-31)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_moneycardY_261231
 
 # [1원] 네이버페이 운세 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/730013
@@ -34,11 +37,14 @@ https://insurance.pay.naver.com/?inflow=point_category
 # [5원+α] 오늘의 미션 클릭 (퀵리워드)
 https://point.pay.naver.com/pc/main?category=quickreward
 
-# [랜덤 4원+α] 마이카 방문 혜택
+# [4원~12원] 마이카 방문 혜택
 https://mycar.naver.com/?from=infoPush
 
 # [1원+α] 포인트뽑기 토스트 적립 (모바일 전용)
 https://home.pay.naver.com/?from=pay_main
+
+# [3원] Npay 여기 누르면 3원 (모바일 메인 상단)
+https://home.pay.naver.com/?from=main_pay_icon
 
 # [10원] 매일 오후 2시 브랜드뽑기
 https://campaign2.naver.com/npay/branddraw/?from=pointtab
@@ -51,6 +57,9 @@ https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=18&pageKey=
 
 # [20원] 연금 혜택 확인 (주 1회 리셋)
 https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
+
+# [랜덤 포인트] Npay 페이펫 키우기 (퀵리워드 3~6회)
+https://new-m.pay.naver.com/public/sharing/paypet
 
 # [1원+α] 네이버플러스 스토어 발견
 https://mkt.naver.com/store_discovery
