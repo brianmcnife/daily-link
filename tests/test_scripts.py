@@ -2926,6 +2926,296 @@ class NaverPayBalanceLookupTest(unittest.TestCase):
         self.assertEqual(result["status"], naver_click.BALANCE_LOGIN_EXPIRED)
 
 
+# ------------------------------------------------------------
+# naver_click.py — 닫힌 탭 재사용(TargetClosedError) 회귀 방지
+# ------------------------------------------------------------
+class TargetClosedError(Exception):
+    """Playwright 의 TargetClosedError 흉내 (클래스 이름을 그대로 씁니다)."""
+
+
+class _CloseAwarePage:
+    """is_closed() 와 'close' 이벤트를 지원하는 테스트용 페이지."""
+
+    def __init__(self, name="page", routes=None):
+        self.name = name
+        self.closed = False
+        self.listeners = {}
+        self.init_scripts = []
+        self.url = "about:blank"
+        self.goto_calls = []
+        self.body_text = ""
+        self.page_title = ""
+        self.routes = routes or {}
+        self.fail_goto_once_with = None
+
+    def on(self, event, handler):
+        self.listeners.setdefault(event, []).append(handler)
+
+    def is_closed(self):
+        return self.closed
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for handler in list(self.listeners.get("close", [])):
+            handler()
+
+    def add_init_script(self, script=None, path=None):
+        self.init_scripts.append(script)
+
+    def goto(self, url, wait_until=None, timeout=None):
+        if self.fail_goto_once_with is not None:
+            exc = self.fail_goto_once_with
+            self.fail_goto_once_with = None
+            raise exc
+        if self.closed:
+            raise TargetClosedError("Target page, context or browser has been closed")
+        self.goto_calls.append(url)
+        outcome = self.routes.get(url)
+        if isinstance(outcome, dict):
+            self.url = outcome.get("url", url)
+            self.body_text = outcome.get("text", "")
+        else:
+            self.url = url
+            self.body_text = ""
+        return _FakeBalanceResponse()
+
+    def locator(self, selector):
+        page = self
+
+        class _Loc:
+            def inner_text(self, timeout=None):
+                return page.body_text
+
+        return _Loc()
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def title(self):
+        return self.page_title
+
+
+class _CloseAwareContext(FakeCdpContext):
+    """_CloseAwarePage 를 만들어 주는 CDP 컨텍스트 흉내."""
+
+    def __init__(self, pages=None, routes=None, fail_second_page_once=None):
+        super().__init__(pages)
+        self.routes = routes or {}
+        self.fail_second_page_once = fail_second_page_once
+        self.created = []
+
+    def new_page(self, *args, **kwargs):
+        page = _CloseAwarePage(f"script-page-{len(self.created) + 1}", routes=self.routes)
+        if len(self.created) == 1 and self.fail_second_page_once is not None:
+            page.fail_goto_once_with = self.fail_second_page_once
+        self.created.append(page)
+        self.new_pages.append(page)
+        self._pages.append(page)
+        return page
+
+
+class _FakeSyncPlaywright:
+    def __init__(self, p):
+        self._p = p
+
+    def __enter__(self):
+        return self._p
+
+    def __exit__(self, *exc):
+        return False
+
+
+class CdpClosedPageTest(unittest.TestCase):
+    def test_closed_page_is_removed_from_pages_and_forgotten(self):
+        ctx = _CloseAwareContext([FakeCdpPage("user-tab")])
+        browser = FakeCdpBrowser([ctx])
+        session = naver_click.CdpSession(browser, ctx)
+        page = session.new_page()
+        self.assertEqual(session.pages, [page])
+        page.close()
+        self.assertTrue(page.is_closed())
+        self.assertEqual(session.pages, [])
+        self.assertNotIn(page, session._own_pages)
+        # 다음 탭 요청은 닫힌 탭이 아니라 새 탭을 받는다
+        nxt = naver_click._get_open_page(session)
+        self.assertIsNot(nxt, page)
+        self.assertFalse(nxt.is_closed())
+        self.assertEqual(session.pages, [nxt])
+
+    def test_mock_page_without_is_closed_is_treated_as_open(self):
+        ctx = FakeCdpContext([FakeCdpPage("user-tab")])
+        browser = FakeCdpBrowser([ctx])
+        session = naver_click.CdpSession(browser, ctx)
+        page = session.new_page()  # FakeCdpPage 는 is_closed() 가 없다
+        self.assertEqual(session.pages, [page])
+
+    def test_get_open_page_skips_closed_and_opens_when_all_closed(self):
+        closed = _CloseAwarePage("closed")
+        closed.close()
+        opened = _CloseAwarePage("open")
+
+        class _Ctx:
+            def __init__(self, pages):
+                self.pages = list(pages)
+                self.new_calls = 0
+
+            def new_page(self):
+                self.new_calls += 1
+                return _CloseAwarePage("fresh")
+
+        ctx = _Ctx([closed, opened])
+        self.assertIs(naver_click._get_open_page(ctx), opened)
+        self.assertEqual(ctx.new_calls, 0)
+
+        ctx2 = _Ctx([closed])
+        fresh = naver_click._get_open_page(ctx2)
+        self.assertEqual(ctx2.new_calls, 1)
+        self.assertEqual(fresh.name, "fresh")
+
+
+class NaverClickMainFlowTest(unittest.TestCase):
+    BALANCE_URL = naver_click.NPAY_BALANCE_URLS[0]
+
+    def _run_main(self, ctx, tmpdir):
+        urls = [f"https://campaign2.naver.com/click?n={i}" for i in range(1, 19)]
+        urls_file = tmpdir / "urls.txt"
+        urls_file.write_text("\n".join(urls) + "\n", encoding="utf-8")
+        profile = tmpdir / "profile"
+        profile.mkdir()
+        browser = FakeCdpBrowser([ctx])
+        fake = FakeCdpPlaywright(browser)
+        logs = []
+        with mock.patch.object(naver_click, "PROFILE_DIR", profile), \
+                mock.patch.object(naver_click, "BALANCE_STATE_FILE", tmpdir / "state.json"), \
+                mock.patch.object(naver_click, "COOKIES_BACKUP", tmpdir / "no_cookies.json"), \
+                mock.patch.object(naver_click, "cdp_reachable", return_value=True), \
+                mock.patch.object(naver_click, "sync_playwright", lambda: _FakeSyncPlaywright(fake)), \
+                mock.patch.object(
+                    naver_click, "make_logger", return_value=lambda m, echo=True: logs.append(m)
+                ), \
+                mock.patch.object(naver_click.time, "sleep"), \
+                mock.patch.object(naver_click.random, "uniform", return_value=0.0):
+            code = naver_click.main(
+                [
+                    "--urls",
+                    str(urls_file),
+                    "--source",
+                    str(tmpdir / "no_source.txt"),
+                    "--seconds",
+                    "0",
+                ]
+            )
+        return code, logs, urls, browser
+
+    def test_lookup_balance_closed_tab_then_18_clicks_all_succeed(self):
+        routes = {self.BALANCE_URL: {"text": "내 포인트\n12,340원"}}
+        ctx = _CloseAwareContext([FakeCdpPage("user-tab")], routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            code, logs, urls, browser = self._run_main(ctx, pathlib.Path(tmp))
+        self.assertEqual(code, 0)
+        # 잔액 조회용으로 연 첫 탭은 잔액 URL만 열고 닫혔고, 클릭은 두 번째 탭에서 18개를 모두 처리
+        self.assertEqual(ctx.created[0].goto_calls, [self.BALANCE_URL])
+        self.assertEqual(ctx.created[1].goto_calls, urls)
+        self.assertTrue(any("완료: 성공 18 · 실패 0 · 로그인만료 0" in line for line in logs), logs)
+        self.assertFalse(any("TargetClosedError" in line for line in logs))
+        self.assertTrue(any("[잔액] 네이버페이 포인트 12,340원" in line for line in logs))
+
+    def test_target_closed_error_mid_loop_retries_once_on_new_tab(self):
+        routes = {self.BALANCE_URL: {"text": "보유 포인트 12,340원"}}
+        ctx = _CloseAwareContext(
+            [FakeCdpPage("user-tab")],
+            routes,
+            fail_second_page_once=TargetClosedError(
+                "Target page, context or browser has been closed"
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            code, logs, urls, browser = self._run_main(ctx, pathlib.Path(tmp))
+        self.assertEqual(code, 0)
+        self.assertTrue(any("TargetClosedError) → 새 탭에서 다시 시도" in line for line in logs))
+        self.assertTrue(any("완료: 성공 18 · 실패 0 · 로그인만료 0" in line for line in logs), logs)
+        # 문제가 있던 탭은 버려지고(goto 성공 기록 없음), 새로 연 세 번째 탭이 18개를 모두 처리
+        self.assertEqual(ctx.created[1].goto_calls, [])
+        self.assertEqual(ctx.created[2].goto_calls, urls)
+
+
+class NaverPayBalanceDiagnosticTest(unittest.TestCase):
+    URL1 = naver_click.NPAY_BALANCE_URLS[0]
+
+    def test_parse_failed_log_has_short_sanitized_diagnostic(self):
+        text = "\n".join(
+            [
+                "네이버페이 메인",
+                "https://point.pay.naver.com/landing?token=SECRET123",
+                "이벤트 최대 10,000원 적립",
+                "포인트를 확인해 보세요",
+                "안내 문구",
+            ]
+        )
+
+        class _TitledPage(_FakeBalancePage):
+            def title(self):
+                return "네이버페이"
+
+        class _TitledContext(_FakeBalanceContext):
+            def new_page(self):
+                page = _TitledPage(self.routes)
+                self.pages_created.append(page)
+                return page
+
+        ctx = _TitledContext({self.URL1: {"text": text}})
+        logs = []
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, log=logs.append, urls=(self.URL1,))
+        self.assertEqual(result["status"], naver_click.BALANCE_PARSE_FAILED)
+        self.assertIsNone(result["balance"])
+        line = logs[0]
+        self.assertIn("[잔액] 파싱 실패 — ", line)
+        self.assertIn('title="네이버페이"', line)
+        self.assertIn("이벤트 최대 10,000원 적립", line)
+        self.assertIn("포인트를 확인해 보세요", line)
+        self.assertNotIn("안내 문구", line)
+        # URL 쿼리 토큰·긴 토큰 문자열은 로그에 남기지 않는다
+        self.assertNotIn("SECRET123", line)
+        self.assertNotIn("token=", line)
+        self.assertNotIn("landing", line)
+        diag = line.split(" | ", 1)[1]
+        self.assertLessEqual(len(diag), naver_click.BALANCE_DIAG_MAX_CHARS)
+
+    def test_diagnostic_is_capped_at_120_chars(self):
+        long_line = "포인트 " + ("가나 다라 마바 사아 " * 12) + "원"
+        text = long_line + "\n" + long_line
+
+        class _LongTitlePage(_FakeBalancePage):
+            def title(self):
+                return "제목 " * 60
+
+        class _LongTitleContext(_FakeBalanceContext):
+            def new_page(self):
+                page = _LongTitlePage(self.routes)
+                self.pages_created.append(page)
+                return page
+
+        ctx = _LongTitleContext({self.URL1: {"text": text}})
+        logs = []
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, log=logs.append, urls=(self.URL1,))
+        self.assertEqual(result["status"], naver_click.BALANCE_PARSE_FAILED)
+        diag = logs[0].split(" | ", 1)[1]
+        self.assertLessEqual(len(diag), naver_click.BALANCE_DIAG_MAX_CHARS)
+        self.assertTrue(diag.endswith("…"))
+
+    def test_parse_failed_without_title_method_still_logs(self):
+        ctx = _FakeBalanceContext({self.URL1: {"text": "그냥 다른 화면"}})
+        logs = []
+        with mock.patch.object(naver_click, "BALANCE_TEXT_WAIT_S", 0.0):
+            result = naver_click.lookup_npay_balance(ctx, log=logs.append, urls=(self.URL1,))
+        self.assertEqual(result["status"], naver_click.BALANCE_PARSE_FAILED)
+        self.assertIn("[잔액] 파싱 실패 — ", logs[0])
+
+
 class NaverPayBalanceStateTest(unittest.TestCase):
     def test_save_and_load_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

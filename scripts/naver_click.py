@@ -409,12 +409,27 @@ def cdp_reachable(cdp_url: str | None = None, timeout: float = CDP_CHECK_TIMEOUT
         return False
 
 
+def _page_is_closed(page) -> bool:
+    """페이지가 닫혔는지 안전하게 확인합니다.
+
+    Playwright 의 page.is_closed() 는 메서드이고, 테스트용 mock 처럼 is_closed 가 없는
+    객체는 열려 있는 것으로 취급합니다. 확인 중 오류가 나도 열린 것으로 봅니다.
+    """
+    try:
+        checker = getattr(page, "is_closed", None)
+        if checker is None:
+            return False
+        return bool(checker() if callable(checker) else checker)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class CdpSession:
     """일반 크롬(CDP)에 붙었을 때 쓰는 컨텍스트 래퍼.
 
     · context.close() 를 불러도 사용자의 크롬 창·탭은 닫지 않습니다.
       스크립트가 연 페이지만 닫고 CDP 연결만 끊습니다(browser.close()).
-    · context.pages 는 스크립트가 연 페이지(새 탭·팝업)만 돌려줍니다.
+    · context.pages 는 스크립트가 연 페이지(새 탭·팝업) 중 아직 닫히지 않은 것만 돌려줍니다.
     """
 
     def __init__(self, browser, context):
@@ -428,7 +443,14 @@ class CdpSession:
 
     @property
     def pages(self):
-        return list(self._own_pages)
+        # 닫힌 페이지(예: 잔액 조회 전용 탭)를 돌려주면 다음 클릭이 TargetClosedError 로 실패합니다.
+        return [page for page in self._own_pages if not _page_is_closed(page)]
+
+    def _forget(self, page):
+        try:
+            self._own_pages.remove(page)
+        except ValueError:
+            pass
 
     def _adopt(self, page):
         if page in self._own_pages:
@@ -436,6 +458,10 @@ class CdpSession:
         self._own_pages.append(page)
         try:
             page.on("popup", self._adopt)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            page.on("close", lambda _page=page: self._forget(_page))
         except Exception:  # noqa: BLE001
             pass
         for handler in list(self._page_handlers):
@@ -489,6 +515,35 @@ class CdpSession:
 
     def __getattr__(self, name):
         return getattr(self._context, name)
+
+
+def _get_open_page(context):
+    """닫히지 않은 첫 페이지를 돌려주고, 없으면 새 탭을 엽니다.
+
+    닫힌 탭을 그대로 다시 쓰면 page.goto 가 TargetClosedError 로 실패하므로
+    context.pages 에서 열려 있는 탭만 골라 씁니다.
+    """
+    try:
+        pages = list(context.pages or [])
+    except Exception:  # noqa: BLE001
+        pages = []
+    for page in pages:
+        if not _page_is_closed(page):
+            return page
+    return context.new_page()
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    """탭이 닫혀서 난 오류(TargetClosedError)인지 판별합니다."""
+    name = exc.__class__.__name__
+    if name == "TargetClosedError":
+        return True
+    text = str(exc or "").lower()
+    return (
+        "targetclosederror" in text
+        or "target page, context or browser has been closed" in text
+        or "target closed" in text
+    )
 
 
 def open_context(p, *, headless: bool, args: list[str] | None = None, log=None, **extra):
@@ -663,6 +718,54 @@ def _read_body_text(page) -> str:
         return ""
 
 
+BALANCE_DIAG_MAX_CHARS = 120
+
+
+def _sanitize_diag_line(text: str, max_len: int = 80) -> str:
+    """진단 로그용 한 줄 요약. URL·토큰·쿠키처럼 보이는 값은 지웁니다."""
+    line = str(text or "")
+    line = re.sub(r"https?://\S+", " ", line)
+    line = re.sub(r"[?&](?:token|access_token|refresh_token|code|state|auth|session|ticket)[^&\s]*", "", line, flags=re.IGNORECASE)
+    line = re.sub(r"(?:NID_AUT|NID_SES|NID_JKL|Cookie)\s*[=:]\s*\S+", " ", line, flags=re.IGNORECASE)
+    line = re.sub(r"\S{30,}", "[생략]", line)
+    line = re.sub(r"\s+", " ", line).strip()
+    if len(line) > max_len:
+        line = line[: max_len - 1] + "…"
+    return line
+
+
+def _balance_parse_failed_diagnostic(page, text: str) -> str:
+    """[잔액] 파싱 실패 원인 확인용 짧은 진단(페이지 title + '포인트'/'원'이 든 상위 1~2줄).
+
+    잔액을 0원으로 추정하지 않는 원칙은 그대로 두고, 로그로만 원인을 볼 수 있게 합니다.
+    총 길이는 BALANCE_DIAG_MAX_CHARS(120자)를 넘지 않습니다.
+    """
+    title = ""
+    try:
+        title = _sanitize_diag_line(page.title() or "")
+    except Exception:  # noqa: BLE001
+        title = ""
+    hints: list[str] = []
+    for raw in (text or "").splitlines():
+        line = _sanitize_diag_line(raw)
+        if not line:
+            continue
+        if "포인트" in line or "원" in line:
+            if line not in hints:
+                hints.append(line)
+        if len(hints) >= 2:
+            break
+    parts = []
+    if title:
+        parts.append(f'title="{title}"')
+    if hints:
+        parts.append('본문="' + " / ".join(hints) + '"')
+    diag = " · ".join(parts)
+    if len(diag) > BALANCE_DIAG_MAX_CHARS:
+        diag = diag[: BALANCE_DIAG_MAX_CHARS - 1] + "…"
+    return diag
+
+
 def is_balance_login_expired(url: str, text: str) -> bool:
     """잔액 페이지가 로그인 화면(또는 로그인 안내)으로 빠졌는지."""
     if is_login_url(url):
@@ -755,7 +858,9 @@ def lookup_npay_balance(context, log=None, urls=None, now: dt.datetime | None = 
             last_status = BALANCE_PARSE_FAILED
             last_url = final_url
             last_reason = "본문에서 보유 포인트 금액을 찾지 못함"
-            emit(f"[잔액] 파싱 실패 — {final_url[:100]}")
+            diag = _balance_parse_failed_diagnostic(page, text)
+            suffix = f" | {diag}" if diag else ""
+            emit(f"[잔액] 파싱 실패 — {final_url[:100]}{suffix}")
         return result(last_status, url=last_url, reason=last_reason or "후보 페이지에서 잔액을 읽지 못함")
     finally:
         if page is not None:
@@ -1311,23 +1416,50 @@ def main(argv: list[str] | None = None) -> int:
 
             for idx, url in enumerate(urls, start=1):
                 label = f"[{idx}/{len(urls)}]"
-                page = context.pages[0] if context.pages else context.new_page()
-                try:
-                    response = page.goto(url, wait_until="domcontentloaded", timeout=25_000)
-                    status = response.status if response else "?"
-                    if is_login_url(page.url):
-                        login_expired += 1
-                        log(f"{label} 로그인 만료 — {url}")
-                        if login_expired >= 2:
-                            log("[중단] 네이버 로그인이 풀렸어요. 'python3 login_once.py' 로 다시 로그인해 주세요.")
-                            break
-                    else:
-                        ok += 1
-                        log(f"{label} OK({status}) {args.seconds:g}초 체류 — {page.url[:90]}")
-                except Exception as exc:  # noqa: BLE001
-                    failed += 1
-                    failed_items.append(f"[{idx}] {exc.__class__.__name__}: {url[:60]}")
-                    log(f"{label} 실패({exc.__class__.__name__}) — {url}")
+                page = _get_open_page(context)
+                attempt = 0
+                outcome = "failed"
+                status = "?"
+                landed_url = url
+                while True:
+                    try:
+                        response = page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+                        status = response.status if response else "?"
+                        landed_url = page.url or url
+                        outcome = "login" if is_login_url(landed_url) else "ok"
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        if attempt < 1 and _is_target_closed_error(exc):
+                            # 탭이 닫힌 채 남아 있으면 그 탭을 버리고 새 탭에서 한 번 더 시도합니다.
+                            log(f"{label} 닫힌 탭 재사용 감지(TargetClosedError) → 새 탭에서 다시 시도")
+                            try:
+                                page.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            try:
+                                page = context.new_page()
+                            except Exception as open_exc:  # noqa: BLE001
+                                failed += 1
+                                failed_items.append(f"[{idx}] {open_exc.__class__.__name__}: {url[:60]}")
+                                log(f"{label} 실패({open_exc.__class__.__name__}) — 새 탭을 열지 못함")
+                                outcome = "failed"
+                                break
+                            attempt += 1
+                            continue
+                        failed += 1
+                        failed_items.append(f"[{idx}] {exc.__class__.__name__}: {url[:60]}")
+                        log(f"{label} 실패({exc.__class__.__name__}) — {url}")
+                        outcome = "failed"
+                        break
+                if outcome == "login":
+                    login_expired += 1
+                    log(f"{label} 로그인 만료 — {url}")
+                    if login_expired >= 2:
+                        log("[중단] 네이버 로그인이 풀렸어요. 'python3 login_once.py' 로 다시 로그인해 주세요.")
+                        break
+                elif outcome == "ok":
+                    ok += 1
+                    log(f"{label} OK({status}) {args.seconds:g}초 체류 — {landed_url[:90]}")
                 time.sleep(args.seconds + random.uniform(0.2, 1.2))
 
                 # 광고 링크가 새 창을 띄우면 정리 (원래 탭만 남김)
