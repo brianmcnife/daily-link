@@ -1,23 +1,35 @@
-# 2026-12-31 (목) 네이버페이 클릭/체류 적립 링크 (21건)
-# 출처: yadolee.com/lifeinfo/3010, etoland.co.kr (2026-12-31 일일적립), damoang.net/economy/85062
+# 2027-01-01 (금) 네이버페이 클릭/체류 적립 링크 (24건)
+# 출처: etoland.co.kr (2027-01-01 일일적립 클릭 43원), hotdeal.zip (27.1.1), ruliweb 110319, appchicken.co.kr/naverpay
+
+# [15원] Npay 15원 클릭 적립 (2027-01-01)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2027010101_2701_1223
+
+# [클릭 적립] Npay 포인트뽑기 1226 (2027-01-01)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_270101_1226
+
+# [클릭 적립] Npay 포인트뽑기 1266 (2027-01-01)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_270101_1266
+
+# [클릭 적립] Npay 2027-01-01 캠페인 1001
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_20270101_2701_1001
+
+# [클릭 적립] Npay 2027-01-01 캠페인 1016
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_20270101_2701_1016
+
+# [1원] Npay 혜택 (2027-01-01)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_270101
+
+# [1원] Npay 삼성페이 (2027-01-01)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_spay_270101
+
+# [클릭 적립] Npay 광고 캠페인 1149069 (2027-01-01)
+https://ofw.adison.co/u/naverpay/ads/1149069
+
+# [클릭 적립] Npay 광고 캠페인 997288 (2027-01-01)
+https://ofw.adison.co/u/naverpay/ads/997288
 
 # [12원] SK Telecom T 로밍 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/1284617
-
-# [15원] 이케아 코리아 (2026-12-31)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026123101_2701_1213
-
-# [5원] Npay 우리체크카드 (2026-12-31)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2026120706_2612_1231
-
-# [1원] Npay 혜택 (2026-12-31)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_261231
-
-# [1원] Npay 주택화재보험 (2026-12-31)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_homefire_261231
-
-# [1원] Npay 머니카드 Y (2026-12-31)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_moneycardY_261231
 
 # [1원] 네이버페이 운세 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/730013
