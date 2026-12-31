@@ -1,6 +1,7 @@
 # 2027-01-01 (금) 네이버페이 클릭/체류 적립 링크 (25건)
 # 출처: etoland.co.kr 9704315 (2027-01-01 일일적립 클릭 43원), appchicken.co.kr/naverpay (01-01 02:03 갱신), hotdeal.zip (27.1.1), ruliweb 110319
 # 당일 클릭 9건 합계 43원 + 상시 링크 16건(약 70원+)
+# 제외: 인스타 팔로우·유튜브 구독형 120~180원(수동 참여 필요), 앱 설치·결제·동의 필요 항목
 
 # [15원] 네이버 버드 15원 (2027-01-01 당일)
 https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2027010101_2701_1223
@@ -28,9 +29,6 @@ https://ofw.adison.co/u/naverpay/ads/997288
 
 # [1원] CJ웰케어 (2027-01-01 당일)
 https://ofw.adison.co/u/naverpay/ads/1149069
-
-# [180원·14시 오픈] 단꿈m 인스타그램 팔로우 (선착순)
-https://ofw.adison.co/u/naverpay/ads/1284629
 
 # [12원] SK Telecom T 로밍 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/1284617
