@@ -1,7 +1,13 @@
-# 2027-01-02 (토) 네이버페이 클릭/체류 적립 링크 (20건)
-# 출처: yadolee.com/lifeinfo/3017 (2027-01-02), damoang.net/economy/85143 (00:18), etoland 9706951·ruliweb 110338 (00:21~22)
-# 당일 클릭 18원(KB손해보험 15원 + Npay 혜택·마이카 1원씩) + 운세 1원 + 상시 링크(결제홈 10원·연금 20원·마이카·보험·퀵리워드·브랜드뽑기 10원 등 약 70원+)
-# 제외: 인스타 팔로우·유튜브 구독형(수동 참여 필요), 앱 설치·결제·동의 필요 항목
+# 2027-01-02 (토) 네이버페이 클릭/체류 적립 링크 (24건)
+# 출처: yadolee.com/lifeinfo/3017 (2027-01-02), damoang.net/economy/85143 (00:18), etoland 9706951·ruliweb 110338 (00:21~22), milengo 1002053 (00:05)
+# 당일 클릭 18원(KB손해보험 15원 + Npay 혜택·마이카 1원씩) + 운세 1원 + 시간대 오픈형(SKT T 로밍 12원·크린토피아 12원, 09시) + 상시 링크(결제홈 10원·연금 20원·마이카·보험·퀵리워드·브랜드뽑기 10원 등 약 70원+)
+# 제외: 인스타 팔로우·유튜브 구독형 120~180원(수동 참여 필요), 앱 설치·결제·동의 필요 항목
+
+# [12원] SK Telecom T 로밍 (자정 오픈, 마감 빠름)
+https://ofw.adison.co/u/naverpay/ads/1284617
+
+# [12원] 크린토피아 네이버 통합멤버십 (09시 오픈)
+https://ofw.adison.co/u/naverpay/ads/1318840
 
 # [15원] KB손해보험 (2027-01-02 당일)
 https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2027010201_2701_02_1847
@@ -38,6 +44,9 @@ https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=16&pageKey=
 
 # [직접 적립/선착순] 즉시 적립 미션 상세 (rank=18)
 https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=18&pageKey=quickreward
+
+# [직접 적립/선착순] 모든 혜택 페이지 (rank=20, pageKey=all)
+https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=20&pageKey=all
 
 # [3원] Npay 여기 누르면 3원 (모바일 메인 상단)
 https://home.pay.naver.com/?from=main_pay_icon
