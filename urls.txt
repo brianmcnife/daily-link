@@ -1,37 +1,16 @@
-# 2027-01-01 (금) 네이버페이 클릭/체류 적립 링크 (25건)
-# 출처: etoland.co.kr 9704315 (2027-01-01 일일적립 클릭 43원), appchicken.co.kr/naverpay (01-01 02:03 갱신), hotdeal.zip (27.1.1), ruliweb 110319
-# 당일 클릭 9건 합계 43원 + 상시 링크 16건(약 70원+)
-# 제외: 인스타 팔로우·유튜브 구독형 120~180원(수동 참여 필요), 앱 설치·결제·동의 필요 항목
+# 2027-01-02 (토) 네이버페이 클릭/체류 적립 링크 (20건)
+# 출처: yadolee.com/lifeinfo/3017 (2027-01-02), damoang.net/economy/85143 (00:18), etoland 9706951·ruliweb 110338 (00:21~22)
+# 당일 클릭 18원(KB손해보험 15원 + Npay 혜택·마이카 1원씩) + 운세 1원 + 상시 링크(결제홈 10원·연금 20원·마이카·보험·퀵리워드·브랜드뽑기 10원 등 약 70원+)
+# 제외: 인스타 팔로우·유튜브 구독형(수동 참여 필요), 앱 설치·결제·동의 필요 항목
 
-# [15원] 네이버 버드 15원 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2027010101_2701_1223
+# [15원] KB손해보험 (2027-01-02 당일)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_2027010201_2701_02_1847
 
-# [10원] 네이버 버드 10원 1 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_270101_1226
+# [1원] Npay 혜택 (2027-01-02 당일)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_270102
 
-# [10원] 네이버 버드 10원 2 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_pointdraw_270101_1266
-
-# [2원] 미래에셋증권 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_20270101_2701_1016
-
-# [2원] 한국투자증권 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=cr_20270101_2701_1001
-
-# [1원] Npay 혜택 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_benefit_270101
-
-# [1원] Npay 삼성페이 (2027-01-01 당일)
-https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_spay_270101
-
-# [1원] 코카콜라 (2027-01-01 당일)
-https://ofw.adison.co/u/naverpay/ads/997288
-
-# [1원] CJ웰케어 (2027-01-01 당일)
-https://ofw.adison.co/u/naverpay/ads/1149069
-
-# [12원] SK Telecom T 로밍 (자정 초기화)
-https://ofw.adison.co/u/naverpay/ads/1284617
+# [1원] Npay 마이카 (2027-01-02 당일)
+https://campaign2.naver.com/npay/v2/click-point/?eventId=pointdraw_mycar_270102
 
 # [1원] 네이버페이 운세 (자정 초기화)
 https://ofw.adison.co/u/naverpay/ads/730013
@@ -39,11 +18,14 @@ https://ofw.adison.co/u/naverpay/ads/730013
 # [1원] 가장 빠른 즉시적립 혜택 보기 (10시 초기화)
 https://ofw.adison.co/u/naverpay/ads/67823
 
-# [1원~5원+α] 쇼핑라이브·예고편 적립 (예고 11건)
+# [1원~5원+α] 쇼핑라이브·예고편 적립 (예고 1건)
 https://external-token.pay.naver.com/entry/pincrux?gd=ab8e18ef4ebebeddc0b3152ce9c9006e14fc05242e3fc9ce32246ea6a9543074
 
 # [10원] 결제홈 스크롤 15초 (월 5회)
 https://new-m.pay.naver.com/historybenefit/home
+
+# [20원] 연금 혜택 확인 (주 1회 리셋)
+https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
 
 # [3원+α] 보험 클릭하고 포인트 받기 (3회)
 https://insurance.pay.naver.com/?inflow=point_category
@@ -51,29 +33,32 @@ https://insurance.pay.naver.com/?inflow=point_category
 # [5원+α] 오늘의 미션 클릭 (퀵리워드)
 https://point.pay.naver.com/pc/main?category=quickreward
 
-# [4원~12원] 마이카 방문 혜택
-https://mycar.naver.com/?from=infoPush
-
-# [1원+α] 포인트뽑기 토스트 적립 (모바일 전용)
-https://home.pay.naver.com/?from=pay_main
-
-# [3원] Npay 여기 누르면 3원 (모바일 메인 상단)
-https://home.pay.naver.com/?from=main_pay_icon
-
-# [10원] 매일 오후 2시 브랜드뽑기
-https://campaign2.naver.com/npay/branddraw/?from=pointtab
-
 # [직접 적립/선착순] 즉시 적립 혜택보기 (rank=16)
 https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=16&pageKey=quickreward
 
 # [직접 적립/선착순] 즉시 적립 미션 상세 (rank=18)
 https://point.pay.naver.com/pc/mission-detail?dataType=category&rank=18&pageKey=quickreward
 
-# [20원] 연금 혜택 확인 (주 1회 리셋)
-https://point.pay.naver.com/mission-detail?dataType=module&rank=7&pageKey=pensionmission&rankType=RANDOM_DAILY&sortCompletedAdToLast=false&mssCode=pensionmission
+# [3원] Npay 여기 누르면 3원 (모바일 메인 상단)
+https://home.pay.naver.com/?from=main_pay_icon
+
+# [1원+α] 포인트뽑기 토스트 적립 (모바일 전용)
+https://home.pay.naver.com/?from=pay_main
+
+# [10원] 매일 오후 2시 브랜드뽑기
+https://campaign2.naver.com/npay/branddraw/?from=pointtab
+
+# [3원~12원] 마이카 방문 혜택
+https://mycar.naver.com/?from=push1
+
+# [3원~12원] 마이카 방문 혜택 2
+https://mycar.naver.com/?from=infoPush
 
 # [랜덤 포인트] Npay 페이펫 키우기 (퀵리워드 3~6회)
 https://new-m.pay.naver.com/public/sharing/paypet
 
 # [1원+α] 네이버플러스 스토어 발견
 https://mkt.naver.com/store_discovery
+
+# [랜덤 포인트] 퀵리워드 (모바일)
+https://point.pay.naver.com/main?category=quickreward
